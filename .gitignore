@@ -1,0 +1,13 @@
+.workbuddy/
+.tmp-verify/
+node_modules/
+*.tgz
+package-lock.json
+dsh-*/pnpm-lock.yaml
+dsh-*/yarn.lock
+*.log
+.DS_Store
+# 多插件共享的 dsh 依赖真机验证缓存（本地/CI 用，不进版本库）
+dsh-check-env/
+# 本地验证环境记录，仅本地保留，不进开源仓库
+VERIFICATION.md

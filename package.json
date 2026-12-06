@@ -1,0 +1,36 @@
+{
+  "name": "dsh-plugins",
+  "version": "0.0.0",
+  "private": true,
+  "description": "DSH 插件 monorepo：统一管理与发布新开发的插件",
+  "license": "MIT",
+  "author": "sduwall",
+  "homepage": "https://github.com/sduwall/dsh-plugins",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sduwall/dsh-plugins.git"
+  },
+  "bugs": "https://github.com/sduwall/dsh-plugins/issues",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "monorepo"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "packageManager": "pnpm@11.21.0",
+  "scripts": {
+    "test": "pnpm -r test",
+    "test:all": "pnpm -r test",
+    "list": "pnpm -r list --depth -1",
+    "verify:env": "node scripts/verify-dsh-env.mjs",
+    "verify:env:all": "node scripts/verify-dsh-env.mjs --all",
+    "publish:npmjs": "node scripts/publish.mjs --npmjs",
+    "publish:github": "node scripts/publish.mjs --github",
+    "publish:all": "node scripts/publish.mjs --all",
+    "publish:dry-run": "node scripts/publish.mjs --all --dry-run"
+  }
+}

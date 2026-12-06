@@ -1,0 +1,272 @@
+/**
+ * 键值浏览的纯逻辑：键树分组、TTL 展示、按类型读取与写操作命令构造。
+ *
+ * 这里不碰 ioredis，也不读取配置，目的是让「浏览器里的键管理」在没有 Redis
+ * 的环境里也能完整测试。实际执行仍由 src/index.js 的服务层负责，并且所有
+ * 写操作都要经过 enable 总开关、浏览器编辑开关与连接安全网关三道闸。
+ */
+
+export const DEFAULT_SCAN_LIMIT = 500
+export const MAX_SCAN_LIMIT = 5000
+/** 键值浏览翻页时每页默认条数，避免一次扫描返回过多键。 */
+export const DEFAULT_PAGE_SIZE = 200
+export const MAX_HASH_FIELDS = 500
+export const MAX_LIST_ITEMS = 300
+export const MAX_SET_MEMBERS = 500
+export const MAX_ZSET_ITEMS = 300
+export const MAX_STREAM_ITEMS = 100
+export const MAX_STRING_BYTES = 512 * 1024
+
+/** 把用户输入 / 默认值收敛成安全的 SCAN 参数。 */
+export function normalizePattern(pattern) {
+  if (pattern === undefined || pattern === null) return '*'
+  const text = String(pattern).trim()
+  if (text === '' || text.length > 256) return '*'
+  return text
+}
+
+/** 限制一次浏览的规模，避免误点「刷新」把大库全扫一遍。 */
+export function clampLimit(value, fallback = DEFAULT_SCAN_LIMIT, max = MAX_SCAN_LIMIT) {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.max(1, Math.min(max, Math.floor(parsed)))
+}
+
+/**
+ * 归一化为 SCAN 分页参数。cursor 是 Redis 返回的不透明游标（'0' 表示已扫完），
+ * 原样透传给下一次 SCAN；只有空串/非字符串才回退到 '0'。
+ */
+export function normalizePageOptions(options = {}) {
+  const cursor = typeof options.cursor === 'string' && options.cursor !== '' ? options.cursor : '0'
+  return {
+    cursor,
+    limit: clampLimit(options.limit, DEFAULT_PAGE_SIZE, MAX_SCAN_LIMIT),
+    count: clampLimit(options.count, 200, 1000),
+  }
+}
+
+/**
+ * 用一批可控的 SCAN 结果验证翻页语义，供服务端与测试共用。
+ *
+ * 核心规则：SCAN 的 cursor 只能定位到「批边界」，不能在批内截断后继续——
+ * 批内剩下的键会因游标已推进而永久丢失。因此这里整批处理每一批，
+ * 直到收够 limit 或游标归零；返回下一页游标与 hasMore。
+ *
+ * @param scanPage 形如 async (cursor, count) => [nextCursor, keys[]]
+ * @returns { keys, nextCursor, hasMore }
+ */
+export async function collectScanPage(scanPage, options = {}) {
+  const { cursor: startCursor, limit, count } = normalizePageOptions(options)
+  const found = []
+  const seen = new Set()
+  let cursor = startCursor
+  const scanCount = Math.max(1, Math.min(limit, count))
+  const maxRounds = Math.max(20, Math.ceil(MAX_SCAN_LIMIT / scanCount))
+  let rounds = 0
+  do {
+    const [next, batch] = await scanPage(cursor, scanCount)
+    cursor = String(next)
+    for (const raw of batch ?? []) {
+      const key = typeof raw === 'string' ? raw : (raw?.key ?? null)
+      if (typeof key !== 'string' || key === '' || seen.has(key)) continue
+      seen.add(key)
+      found.push(key)
+    }
+    rounds += 1
+    if (cursor === '0') return { keys: found, nextCursor: cursor, hasMore: false }
+    if (found.length >= limit || rounds >= maxRounds) return { keys: found, nextCursor: cursor, hasMore: true }
+  } while (true)
+}
+
+/** TTL（毫秒）转成人话；Redis 约定 -1 永不过期，-2 键不存在。 */
+export function formatTtl(ttlMs) {
+  if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs)) return '未知'
+  if (ttlMs === -2) return '已过期或不存在'
+  if (ttlMs === -1) return '永不过期'
+  if (ttlMs < 0) return '未知'
+  if (ttlMs < 1000) return `${ttlMs} 毫秒`
+  if (ttlMs < 60_000) return `${(ttlMs / 1000).toFixed(1)} 秒`
+  const seconds = Math.floor(ttlMs / 1000)
+  if (ttlMs < 3_600_000) return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+  if (ttlMs < 86_400_000) return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分`
+  return `${Math.floor(seconds / 86400)} 天 ${Math.floor((seconds % 86400) / 3600)} 小时`
+}
+
+/**
+ * 用一次 pipeline 批量取键类型，供左侧键树显示 string/hash/set 等标签。
+ * TYPE 是 O(1) 操作；单个键过期或取类型失败时只跳过该键，不影响键列表。
+ */
+export async function collectKeyTypes(client, keys = []) {
+  const types = new Map()
+  const list = Array.isArray(keys) ? keys : []
+  if (list.length === 0 || typeof client?.pipeline !== 'function') return types
+  try {
+    const pipeline = client.pipeline()
+    for (const key of list) pipeline.type(key)
+    const replies = await pipeline.exec()
+    replies.forEach((reply, index) => {
+      const [error, value] = Array.isArray(reply) ? reply : [null, undefined]
+      if (error === null && typeof value === 'string' && value !== 'none') types.set(list[index], value)
+    })
+  } catch {
+    // 类型标签只是增强信息，取不到时键树仍可正常浏览。
+  }
+  return types
+}
+
+/**
+ * 按分隔符把平铺的键名组织成树（仿 Redis Desktop Manager 的左侧键树）。
+ * 节点形态：folder 有 children；key 有 key（完整键名）与可选的 redisType。
+ * 同名文件夹与键可共存。
+ */
+export function groupKeys(keys, separator = ':', types) {
+  const sep = typeof separator === 'string' && separator !== '' ? separator : ':'
+  const root = { folders: new Map(), keys: new Set() }
+  for (const item of keys) {
+    const key = typeof item === 'string' ? item : item?.key
+    if (typeof key !== 'string' || key === '') continue
+    const parts = key.split(sep).filter((part) => part !== '')
+    if (parts.length <= 1) {
+      root.keys.add(key)
+      continue
+    }
+    let cursor = root
+    for (const part of parts.slice(0, -1)) {
+      if (!cursor.folders.has(part)) cursor.folders.set(part, { folders: new Map(), keys: new Set() })
+      cursor = cursor.folders.get(part)
+    }
+    cursor.keys.add(key)
+  }
+
+  const walk = (node, prefix) => {
+    const folders = [...node.folders.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([label, child]) => {
+        const path = prefix === '' ? label : `${prefix}${sep}${label}`
+        return { type: 'folder', label, path, children: walk(child, path) }
+      })
+    const leaves = [...node.keys]
+      .sort((a, b) => a.localeCompare(b))
+      .map((key) => {
+        const redisType = types instanceof Map ? types.get(key) : undefined
+        return redisType === undefined
+          ? { type: 'key', label: key, key }
+          : { type: 'key', label: key, key, redisType }
+      })
+    return [...folders, ...leaves]
+  }
+
+  return walk(root, '')
+}
+
+/** 收集树里所有键，便于「展开全部」时用。 */
+export function flattenTree(nodes) {
+  const result = []
+  const walk = (list) => {
+    for (const node of list) {
+      if (node.type === 'key') result.push(node.key)
+      else if (Array.isArray(node.children)) walk(node.children)
+    }
+  }
+  walk(nodes)
+  return result
+}
+
+function requireString(value, label) {
+  if (typeof value !== 'string' || value === '') throw new Error(`${label}不能为空`)
+  return value
+}
+
+function requireStringList(value, label) {
+  if (!Array.isArray(value) || value.length === 0) throw new Error(`${label}至少需要一项`)
+  return value.map((item) => requireString(item, label))
+}
+
+/** TTL 编辑：-1 表示 PERSIST，正数表示 PEXPIRE 毫秒。 */
+function ttlArgs(payload) {
+  const ttlMs = Number(payload.ttlMs)
+  if (!Number.isFinite(ttlMs)) throw new Error('过期时间必须是数字')
+  if (ttlMs === -1) return ['PERSIST']
+  if (ttlMs <= 0) throw new Error('过期时间必须大于 0，或填 -1 表示永不过期')
+  return ['PEXPIRE', String(Math.floor(ttlMs))]
+}
+
+/**
+ * 根据编辑动作构造一条确定的 Redis 命令。
+ * 只接受白名单内的 op，字段/成员全部作为独立参数传给 ioredis，不做字符串拼接，
+ * 避免值里带空格、换行或引号时被误解析成多条命令。
+ */
+export function buildWriteCommand(op, payload = {}) {
+  const key = requireString(payload.key, '键名')
+  switch (op) {
+    case 'delete':
+      return { command: 'DEL', args: [key], label: `删除键 ${key}` }
+    case 'expire': {
+      const args = ttlArgs(payload)
+      return { command: args[0], args: [key, ...args.slice(1)], label: '修改过期时间' }
+    }
+    case 'setString': {
+      const value = typeof payload.value === 'string' ? payload.value : requireString(payload.value, '值')
+      const ttl = Number(payload.ttlMs)
+      const args = Number.isFinite(ttl) && ttl > 0
+        ? [key, value, 'PX', String(Math.floor(ttl))]
+        : [key, value]
+      return { command: 'SET', args, label: '修改字符串值' }
+    }
+    case 'hashSet': {
+      if (!Array.isArray(payload.fields) || payload.fields.length === 0) throw new Error('字段不能为空')
+      const args = [key]
+      for (const entry of payload.fields) {
+        if (!Array.isArray(entry) || entry.length !== 2) throw new Error('字段格式应为 [字段名, 值]')
+        args.push(requireString(entry[0], '字段名'), String(entry[1] ?? ''))
+      }
+      return { command: 'HSET', args, label: '修改哈希字段' }
+    }
+    case 'hashDelete':
+      return { command: 'HDEL', args: [key, ...requireStringList(payload.fields, '字段名')], label: '删除哈希字段' }
+    case 'listSet': {
+      const index = Number(payload.index)
+      if (!Number.isInteger(index) || index < 0) throw new Error('列表下标必须是非负整数')
+      return { command: 'LSET', args: [key, String(index), String(payload.value ?? '')], label: '修改列表元素' }
+    }
+    case 'listPush':
+      return { command: 'RPUSH', args: [key, String(payload.value ?? '')], label: '追加列表元素' }
+    case 'listRemove':
+      return { command: 'LREM', args: [key, '0', String(payload.value ?? '')], label: '删除列表元素' }
+    case 'setAdd':
+      return { command: 'SADD', args: [key, ...requireStringList(payload.members, '成员')], label: '添加集合成员' }
+    case 'setRemove':
+      return { command: 'SREM', args: [key, ...requireStringList(payload.members, '成员')], label: '删除集合成员' }
+    case 'zsetAdd': {
+      if (!Array.isArray(payload.items) || payload.items.length === 0) throw new Error('成员不能为空')
+      const args = [key]
+      for (const entry of payload.items) {
+        if (!Array.isArray(entry) || entry.length !== 2) throw new Error('成员格式应为 [分数, 成员]')
+        const score = Number(entry[0])
+        if (!Number.isFinite(score)) throw new Error('分数必须是数字')
+        args.push(String(score), requireString(entry[1], '成员'))
+      }
+      return { command: 'ZADD', args, label: '添加或修改有序集合成员' }
+    }
+    case 'zsetRemove':
+      return { command: 'ZREM', args: [key, ...requireStringList(payload.members, '成员')], label: '删除有序集合成员' }
+    default:
+      throw new Error(`不支持的编辑操作：${String(op)}`)
+  }
+}
+
+/** 按类型生成浏览值所需的只读命令描述，便于测试与服务端复用。 */
+export function describeReadPlan(type, key) {
+  const name = requireString(type, '类型')
+  const target = requireString(key, '键名')
+  switch (name) {
+    case 'string': return { commands: [['GET', [target]]], kind: 'scalar' }
+    case 'hash': return { commands: [['HSCAN', [target]]], kind: 'pairs', limit: MAX_HASH_FIELDS }
+    case 'list': return { commands: [['LLEN', [target]], ['LRANGE', [target, '0', String(MAX_LIST_ITEMS - 1)]]], kind: 'items', limit: MAX_LIST_ITEMS }
+    case 'set': return { commands: [['SCARD', [target]], ['SSCAN', [target]]], kind: 'items', limit: MAX_SET_MEMBERS }
+    case 'zset': return { commands: [['ZCARD', [target]], ['ZRANGE', [target, '0', String(MAX_ZSET_ITEMS - 1), 'WITHSCORES']]], kind: 'pairs', limit: MAX_ZSET_ITEMS }
+    case 'stream': return { commands: [['XLEN', [target]], ['XRANGE', [target, '-', '+', 'COUNT', String(MAX_STREAM_ITEMS)]]], kind: 'stream', limit: MAX_STREAM_ITEMS }
+    case 'none': return { commands: [], kind: 'missing' }
+    default: return { commands: [], kind: 'unsupported' }
+  }
+}

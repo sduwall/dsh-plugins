@@ -1,0 +1,103 @@
+{
+  "name": "@sduwall/dsh-wall-mdb-manager",
+  "version": "0.1.0",
+  "description": "DSH 插件：多连接 Redis 可视化客户端，支持键值浏览、命令工作台、结果格式化与只读/黑名单/白名单安全策略",
+  "license": "MIT",
+  "author": "sduwall",
+  "homepage": "https://github.com/sduwall/dsh-plugins/tree/main/dsh-wall-mdb-manager",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sduwall/dsh-plugins.git",
+    "directory": "dsh-wall-mdb-manager"
+  },
+  "bugs": "https://github.com/sduwall/dsh-plugins/issues",
+  "publishConfig": {
+    "access": "public"
+  },
+  "gitee": {
+    "homepage": "https://gitee.com/sduwall/dsh-plugins/tree/main/dsh-wall-mdb-manager",
+    "repository": "git@gitee.com:sduwall/dsh-plugins.git",
+    "bugs": "https://gitee.com/sduwall/dsh-plugins/issues"
+  },
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./lib/client.js",
+    "./guard": "./src/redis-guard.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ],
+      "platform": "web"
+    },
+    "compatibility": {
+      "settingsApi": "volatile-config",
+      "verifiedDshVersions": [
+        "4.0.5",
+        "4.0.6-alpha.1",
+        "4.0.6-alpha.2",
+        "4.1.0",
+        "4.2.0-alpha.1",
+        "4.2.0-alpha.2",
+        "4.2.0-alpha.3"
+      ],
+      "verifiedSettingsVersions": [
+        "0.2.1-rc.5",
+        "0.2.2-alpha.2",
+        "0.2.2-alpha.3",
+        "0.2.2-rc.1",
+        "0.2.2-rc.2",
+        "0.2.2-rc.3",
+        "0.2.2-rc.4",
+        "0.2.2-rc.5",
+        "0.2.3-alpha.1",
+        "0.2.3-alpha.2",
+        "0.2.3-alpha.3",
+        "0.2.3-alpha.4"
+      ],
+      "verifiedRange": "cordis ^4.0.5 || ^4.1.0 || ^4.2.0-alpha.2 与 dsh-settings >=0.2.1-rc.5 <0.2.4 范围内全部 19 个已发布版本，均经共享验证器真机安装+import+契约探测通过（见根目录 scripts/verify-dsh-env.mjs）",
+      "note": "0.2.x 世代：Config 字段标 volatile，settings.configure({auto:false}) + loader/volatile-update 热对账；桥路由按运行时条目 id 定位描述符。复检：仓库根 pnpm verify:env（缓存 dsh-check-env/ 不入库）。"
+    }
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1",
+    "ioredis": "^5.11.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.5 || ^4.1.0 || ^4.2.0-alpha.2",
+    "@deepseek-ai/dsh-settings": ">=0.2.1-rc.5 <0.2.4"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@deepseek-ai/dsh-settings": "^0.2.2-rc.5"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "redis",
+    "database"
+  ]
+}

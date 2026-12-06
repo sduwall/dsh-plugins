@@ -1,0 +1,2440 @@
+window.__ModuleLoader__.load({
+  id: '@sduwall/dsh-wall-mdb-manager',
+  factory: (require) => {
+    var module = { exports: {} }
+    var exports = module.exports
+    Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
+
+    const react = require('react')
+    const h = react.createElement
+
+    /**
+     * 模块级共享开关：侧边栏入口与抽屉工作台是两个独立的 slot 组件，
+     * 用极简发布订阅同步打开状态，避免依赖宿主未提供的全局 store。
+     */
+    function createToggleStore() {
+      let open = false
+      const listeners = new Set()
+      return {
+        get: () => open,
+        set: (next) => {
+          open = next
+          for (const fn of listeners) fn(open)
+        },
+        toggle: () => { open = !open; for (const fn of listeners) fn(open) },
+        subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn) },
+      }
+    }
+    const workbenchOpen = createToggleStore()
+
+    /**
+     * 宿主 layout 服务（dsh-client-ui-layout 提供）。用于申请右栏轨道：
+     * frame 会据此重算栅格、让中心列让位并放置宽度手柄。apply 阶段注入。
+     */
+    let hostLayout = undefined
+
+    const BRIDGE_PREFIX = '/api/@sduwall/dsh-wall-mdb-manager'
+    const MAX_STRING_BYTES = 512 * 1024
+    const DEFAULT_BLOCKED = [
+      'FLUSHALL', 'FLUSHDB', 'SHUTDOWN', 'DEBUG', 'SCRIPT FLUSH', 'SCRIPT KILL',
+      'CONFIG SET', 'CONFIG REWRITE', 'SLAVEOF', 'REPLICAOF', 'MIGRATE',
+      'RESTORE', 'SELECT', 'SWAPDB', 'KEYS',
+    ]
+
+    /**
+     * 连接目录：用「路径字符串」表示任意层级，不维护父子 id。
+     * 连接用 group 记录所在路径，目录清单单独保存（支持空目录）。
+     * 与服务端 src/connections.js 保持同一套规则（上限 12 层 / 每段 40 字）。
+     */
+    const MAX_FOLDER_SEGMENTS = 12
+    const MAX_FOLDER_NAME_LENGTH = 40
+
+    /** 宽松读取：脏值不抛错，非法段丢弃。 */
+    function folderPathOf(value) {
+      const raw = typeof value === 'string' ? value : String(value ?? '')
+      return raw
+        .split('/')
+        .map((segment) => segment.trim())
+        .filter((segment) => segment !== '' && segment !== '.' && segment !== '..')
+        .slice(0, MAX_FOLDER_SEGMENTS)
+        .map((segment) => segment.slice(0, MAX_FOLDER_NAME_LENGTH))
+        .join('/')
+    }
+
+    /** 严格校验：目录名不接受 /，层级与长度有上限，返回完整路径。 */
+    function normalizeFolderPath(value) {
+      const raw = String(value ?? '').trim()
+      if (raw === '') return ''
+      const segments = raw.split('/').map((segment) => segment.trim()).filter((segment) => segment !== '')
+      if (segments.length > MAX_FOLDER_SEGMENTS) throw new Error(`目录最多 ${MAX_FOLDER_SEGMENTS} 层`)
+      for (const segment of segments) {
+        if (segment === '.' || segment === '..') throw new Error('目录名不能是 . 或 ..')
+        if (segment.length > MAX_FOLDER_NAME_LENGTH) throw new Error(`目录名不能超过 ${MAX_FOLDER_NAME_LENGTH} 个字符`)
+      }
+      return segments.join('/')
+    }
+
+    function folderParent(path) {
+      const value = folderPathOf(path)
+      const index = value.lastIndexOf('/')
+      return index === -1 ? '' : value.slice(0, index)
+    }
+
+    function folderAncestors(path) {
+      const value = folderPathOf(path)
+      if (value === '') return []
+      const result = []
+      let current = ''
+      for (const segment of value.split('/')) {
+        current = current === '' ? segment : `${current}/${segment}`
+        result.push(current)
+      }
+      return result
+    }
+
+    /** 补齐祖先并排序：只登记叶子目录也能还原完整树。 */
+    function expandFolderPaths(list = []) {
+      const paths = new Set()
+      for (const item of list ?? []) {
+        for (const ancestor of folderAncestors(item)) paths.add(ancestor)
+      }
+      return [...paths].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+    }
+
+    /**
+     * 目录树模型。folders 是完整路径列表，groups 是各连接所在目录。
+     * 节点字段：path / name / depth / children / direct（本层连接数）/ total（含子目录）。
+     */
+    function buildFolderTree(folders = [], groups = []) {
+      const nodes = new Map()
+      const ensure = (path) => {
+        if (path === '') return undefined
+        const existing = nodes.get(path)
+        if (existing) return existing
+        const segments = path.split('/')
+        const node = {
+          path,
+          name: segments[segments.length - 1],
+          depth: segments.length - 1,
+          children: [],
+          direct: 0,
+          total: 0,
+        }
+        nodes.set(path, node)
+        const parent = segments.length > 1 ? segments.slice(0, -1).join('/') : ''
+        if (parent !== '') ensure(parent).children.push(node)
+        return node
+      }
+      for (const folder of folders ?? []) ensure(folderPathOf(folder))
+      const counters = new Map()
+      for (const group of groups ?? []) {
+        const path = folderPathOf(group)
+        if (path === '') continue
+        ensure(path)
+        counters.set(path, (counters.get(path) ?? 0) + 1)
+      }
+      const finalize = (node) => {
+        node.direct = counters.get(node.path) ?? 0
+        node.children.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+        node.total = node.direct + node.children.reduce((sum, child) => sum + finalize(child), 0)
+        return node.total
+      }
+      const roots = [...nodes.values()].filter((node) => node.depth === 0)
+      roots.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+      roots.forEach(finalize)
+      return roots
+    }
+
+    /** 在目录树中按路径找节点。 */
+    function findFolderNode(nodes, path) {
+      for (const node of nodes ?? []) {
+        if (node.path === path) return node
+        const hit = findFolderNode(node.children, path)
+        if (hit) return hit
+      }
+      return undefined
+    }
+
+    /** 连接在界面上的完整标签：有目录时带上路径。 */
+    function connectionLabel(connection) {
+      const group = folderPathOf(connection?.group ?? '')
+      return group === '' ? (connection?.name ?? '') : `${group} / ${connection?.name ?? ''}`
+    }
+
+    async function callBridge(path, body) {
+      try {
+        const response = await fetch(`${BRIDGE_PREFIX}${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body ?? {}),
+        })
+        if (!response.ok) return { ok: false, code: 'http-error', message: `HTTP ${response.status}` }
+        return await response.json()
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'unreachable',
+          message: error instanceof Error ? error.message : String(error),
+        }
+      }
+    }
+
+    /**
+     * 宿主设计 token。DSH 客户端的实际变量是 --dsw-alias-* 系列（见
+     * dsh-client-ui-theme/design-platform.css），此前用的 --dsh-color-* 在宿主
+     * 并不存在，全部落到回退值，浅色主题下会变成一整块深色面板浮在应用上。
+     * 这里统一改用宿主真实 token，仅保留极少量回退以防宿主版本差异。
+     */
+    const theme = {
+      surface: 'var(--dsw-alias-bg-base, #ffffff)',
+      panel: 'var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base, #ffffff))',
+      card: 'var(--dsw-alias-card-fill, transparent)',
+      cardHover: 'var(--dsw-alias-card-fill-hover, transparent)',
+      border: 'var(--dsw-alias-border-l3, rgba(0,0,0,0.12))',
+      borderStrong: 'var(--dsw-alias-border-l4, rgba(0,0,0,0.16))',
+      text: 'var(--dsw-alias-label-primary, inherit)',
+      textSecondary: 'var(--dsw-alias-label-secondary, inherit)',
+      textTertiary: 'var(--dsw-alias-label-tertiary, inherit)',
+      // 强调色用 state-business-primary，而不是 button-primary-fill：
+      // 后者在深色主题下解析为近白色（bluish-50），而 label-on-color 同为纯白，
+      // 两者相撞会让选中态按钮变成"白底白字"、完全看不见。
+      // state-business-primary 深色为亮蓝（deepseek-400）、浅色为正蓝（deepseek-500），
+      // 配 label-on-color 的白字在两种主题下都清晰。
+      primary: 'var(--dsw-alias-state-business-primary, #4169e1)',
+      primaryHover: 'var(--dsw-alias-state-business-primary, #4169e1)',
+      primaryText: 'var(--dsw-alias-label-on-color, #ffffff)',
+      hover: 'var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,0.06))',
+      radius: 'var(--dsw-radius-sm, 8px)',
+      radiusMd: 'var(--dsw-radius-md, 12px)',
+    }
+
+    const style = {
+      section: { padding: 0 },
+      row: { marginBottom: 12 },
+      grid: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 12 },
+      label: { display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 5, color: theme.text },
+      input: {
+        width: '100%', boxSizing: 'border-box', padding: '7px 10px', borderRadius: theme.radius,
+        border: `1px solid ${theme.border}`,
+        background: 'transparent', color: theme.text,
+        fontSize: 13, fontFamily: 'inherit',
+      },
+      mono: {
+        width: '100%', boxSizing: 'border-box', padding: '7px 10px', borderRadius: theme.radius,
+        border: `1px solid ${theme.border}`,
+        background: 'transparent', color: theme.text,
+        fontSize: 12, fontFamily: 'monospace',
+      },
+      textarea: {
+        width: '100%', boxSizing: 'border-box', minHeight: 96, padding: '7px 10px',
+        borderRadius: theme.radius, border: `1px solid ${theme.border}`,
+        background: 'transparent', color: theme.text,
+        fontSize: 12, lineHeight: 1.6, fontFamily: 'monospace', resize: 'vertical',
+      },
+      output: {
+        width: '100%', boxSizing: 'border-box', minHeight: 200, maxHeight: '48vh',
+        overflow: 'auto', padding: '10px 12px', borderRadius: theme.radius,
+        border: `1px solid ${theme.border}`,
+        background: theme.card, color: theme.text,
+        fontSize: 12, lineHeight: 1.6, fontFamily: 'monospace', whiteSpace: 'pre-wrap',
+        wordBreak: 'break-all',
+      },
+      hint: { margin: '5px 0 0', fontSize: 12, color: theme.textSecondary, lineHeight: 1.5 },
+      button: {
+        minHeight: 30, padding: '5px 12px', borderRadius: theme.radius,
+        border: `1px solid ${theme.border}`,
+        background: 'transparent', color: theme.text,
+        fontSize: 12, cursor: 'pointer',
+      },
+      primary: {
+        minHeight: 30, padding: '5px 14px', borderRadius: theme.radius,
+        border: `1px solid ${theme.primary}`,
+        background: theme.primary, color: theme.primaryText,
+        fontSize: 12, cursor: 'pointer',
+      },
+      danger: {
+        minHeight: 30, padding: '5px 12px', borderRadius: theme.radius,
+        border: '1px solid var(--dsw-alias-state-error-primary, #d93025)', background: 'transparent',
+        color: 'var(--dsw-alias-state-error-primary, #d93025)', fontSize: 12, cursor: 'pointer',
+      },
+      tab: { minHeight: 30, padding: '5px 14px', borderRadius: theme.radius, fontSize: 12, cursor: 'pointer' },
+      card: {
+        padding: 12, borderRadius: theme.radiusMd, marginBottom: 10, cursor: 'pointer',
+        border: `1px solid ${theme.border}`,
+      },
+    }
+
+    /**
+     * DBeaver 风格树箭头：折叠朝右、展开朝下，叶子节点留等宽占位保证层级对齐。
+     * 用 currentColor 跟随宿主主题文字色，深浅主题都能看清。
+     */
+    function TreeChevron(props) {
+      const open = props.open === true
+      const expandable = props.expandable !== false
+      const triangle = open
+        ? {
+            width: 0, height: 0,
+            borderLeft: '5px solid transparent', borderRight: '5px solid transparent',
+            borderTop: '6px solid currentColor',
+          }
+        : {
+            width: 0, height: 0,
+            borderTop: '5px solid transparent', borderBottom: '5px solid transparent',
+            borderLeft: '6px solid currentColor',
+          }
+      return h('span', {
+        'aria-hidden': 'true',
+        style: {
+          display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+          width: 12, height: 12, flexShrink: 0,
+          color: theme.text, opacity: expandable ? 0.85 : 0.25,
+        },
+      }, expandable
+        ? h('span', { style: triangle })
+        : h('span', { style: { width: 3, height: 3, borderRadius: '50%', background: 'currentColor' } }))
+    }
+
+    function getPath(object, path) {
+      let cursor = object
+      for (const part of path) {
+        if (cursor === undefined || cursor === null) return undefined
+        cursor = cursor[part]
+      }
+      return cursor
+    }
+
+    function parseList(text) {
+      return String(text ?? '')
+        .split(/[\n,;]+/)
+        .map((item) => item.trim().toUpperCase())
+        .filter(Boolean)
+    }
+
+    function listText(value) {
+      return Array.isArray(value) ? value.join('\n') : ''
+    }
+
+    /** 简易 Redis 返回值格式化（与服务端 src/redis-value.js 语义一致）。 */
+    function scalarText(value) {
+      if (value === null || value === undefined) return '(nil)'
+      if (typeof value === 'string') return value
+      if (typeof value === 'object') return JSON.stringify(value)
+      return String(value)
+    }
+    function rawText(value) {
+      if (Array.isArray(value)) return value.map((v, i) => `${i}) ${scalarText(v)}`).join('\n')
+      return scalarText(value)
+    }
+    function hexText(value) {
+      const one = (v) => Array.from(new TextEncoder().encode(scalarText(v)))
+        .map((b) => b.toString(16).padStart(2, '0')).join(' ')
+      if (Array.isArray(value)) return value.map((v, i) => `${i}) ${one(v)}`).join('\n')
+      return one(value)
+    }
+    function tableText(value) {
+      // Redis string 里可能是 JSON 对象/数组文本，先解析成结构化值再出表。
+      let fromJsonText = false
+      if (typeof value === 'string') {
+        const parsed = parseJsonText(value)
+        if (parsed !== undefined) { value = parsed; fromJsonText = true }
+      }
+      if (!Array.isArray(value)) {
+        if (value !== null && typeof value === 'object') {
+          return renderTable(['字段', '值'], Object.entries(value).map(([k, v]) => [k, scalarText(v)]))
+        }
+        return scalarText(value)
+      }
+      if (value.length === 0) return '(空数组)'
+      const rows = []
+      // JSON 文本里的数组按索引列展示；Redis 原生扁平数组（HGETALL/MGET）才按键值对。
+      if (!fromJsonText && value.length % 2 === 0 && value.every((v) => typeof v === 'string')) {
+        for (let i = 0; i < value.length; i += 2) rows.push([value[i], value[i + 1]])
+        return renderTable(['键', '值'], rows)
+      }
+      value.forEach((v, i) => rows.push([String(i), scalarText(v)]))
+      return renderTable(['#', '值'], rows)
+    }
+    function renderTable(headers, rows) {
+      const widths = headers.map((head, col) =>
+        Math.max(head.length, ...rows.map((row) => String(row[col] ?? '').length)),
+      )
+      const line = (cells) => cells.map((cell, i) => String(cell ?? '').padEnd(widths[i])).join('  ')
+      return [line(headers), widths.map((w) => '-'.repeat(w)).join('  '), ...rows.map(line)].join('\n')
+    }
+    /**
+     * JSON 视图：Redis 的 string 值常常是「字符串里装着一段 JSON 文本」。
+     * 直接 JSON.stringify 会把它再包一层引号并转义所有引号，看起来像变成了字符串。
+     * 先尝试解析文本，只有解析成功才按对象/数组缩进格式化；非 JSON 文本保持原文。
+     */
+    function parseJsonText(value) {
+      if (typeof value !== 'string') return undefined
+      const trimmed = value.trim()
+      if (trimmed === '') return undefined
+      try { return JSON.parse(trimmed) } catch { return undefined }
+    }
+    function formatValue(value, mode) {
+      if (mode === 'json') {
+        if (value !== null && typeof value === 'object') return JSON.stringify(value, null, 2)
+        const parsed = parseJsonText(value)
+        // 解析失败时退回原文，避免把普通文本误显示成带引号的 JSON 字符串。
+        return parsed === undefined ? rawText(value) : JSON.stringify(parsed, null, 2)
+      }
+      if (mode === 'hex') return hexText(value)
+      if (mode === 'table') return tableText(value)
+      return rawText(value)
+    }
+
+    /**
+     * 前端语法预检：与服务端 src/commands.js 同源规则（目录由 /commands 下发）。
+     * 只做语法层校验，安全判定仍由服务端网关兜底，这里禁用按钮是为了防手误。
+     */
+    function checkSyntax(text, catalog) {
+      const tokens = String(text ?? '').trim().split(/\s+/).filter(Boolean)
+      if (tokens.length === 0) return { ok: false, reason: '' }
+      const upper = tokens.map((t) => t.toUpperCase())
+      let name = upper[0]
+      let consumed = 1
+      if (upper.length >= 2 && catalog.some((c) => c.name === `${upper[0]} ${upper[1]}`)) {
+        name = `${upper[0]} ${upper[1]}`
+        consumed = 2
+      }
+      const meta = catalog.find((c) => c.name === name)
+      if (!meta) return { ok: false, reason: `未知命令 ${name}，请从联想列表选择`, name }
+      const count = tokens.length - consumed
+      if (count < meta.minArgs) {
+        return { ok: false, reason: `${name} 至少需要 ${meta.minArgs} 个参数 · 用法 ${meta.hint}`, name, meta }
+      }
+      if (meta.maxArgs !== null && count > meta.maxArgs) {
+        return { ok: false, reason: `${name} 最多 ${meta.maxArgs} 个参数 · 用法 ${meta.hint}`, name, meta }
+      }
+      return { ok: true, name, meta }
+    }
+
+    function suggestCommands(text, catalog) {
+      const trimmed = String(text ?? '').trimStart()
+      if (trimmed === '' || /\s/.test(trimmed)) return []
+      const prefix = trimmed.toUpperCase()
+      return catalog
+        .filter((c) => c.name.startsWith(prefix) && c.name !== prefix)
+        .sort((a, b) => a.name.length - b.name.length)
+        .slice(0, 8)
+    }
+
+    /** 人类可读的字节数。 */
+    function humanBytes(bytes) {
+      if (typeof bytes !== 'number' || bytes < 0) return undefined
+      if (bytes < 1024) return `${bytes} B`
+      const units = ['KB', 'MB', 'GB', 'TB']
+      let value = bytes / 1024
+      let i = 0
+      while (value >= 1024 && i < units.length - 1) { value /= 1024; i++ }
+      return `${value.toFixed(2)} ${units[i]}`
+    }
+
+    const CONNECTION_FIELDS = [
+      { key: 'host', label: '主机', placeholder: '127.0.0.1' },
+      { key: 'port', label: '端口', placeholder: '6379', number: true },
+      { key: 'username', label: '用户名', placeholder: '选填（Redis 6 ACL）' },
+      { key: 'db', label: '数据库编号', placeholder: '0', number: true },
+      { key: 'connectTimeout', label: '连接超时（ms）', placeholder: '5000', number: true },
+      { key: 'commandTimeout', label: '命令超时（ms）', placeholder: '5000', number: true },
+      { key: 'maxRetriesPerRequest', label: '重试次数', placeholder: '1', number: true },
+    ]
+
+    /** 顶部可选数据库类型。当前只有 redis；接入新类型时在此登记即可联动 UI。 */
+    const DB_TYPE_OPTIONS = [
+      { value: 'redis', label: 'Redis' },
+    ]
+
+    /**
+     * 连接选择器：按「连接管理」的目录树展示，层级不限。
+     *
+     * 原生 <select> 只支持一层 optgroup，表达不了「服务/环境/库」这种多层关系，
+     * 所以这里自绘下拉：目录行可折叠、连接行可选中，选中值显示为「路径 / 名称」。
+     * 数据全部来自 MdbSection 的 connections/folders，连接管理里改名、移动、删目录后，
+     * 这里和其他标签页会一起重渲染，不需要额外的同步逻辑。
+     */
+    function ConnectionPicker(props) {
+      const connections = props.connections ?? []
+      const folders = props.folders ?? []
+      const value = props.value ?? ''
+      const disabled = props.disabled === true
+      const [open, setOpen] = react.useState(false)
+      const [collapsed, setCollapsed] = react.useState({})
+      const boxRef = react.useRef(null)
+
+      react.useEffect(() => {
+        if (!open) return undefined
+        const onPointerDown = (event) => {
+          if (boxRef.current && !boxRef.current.contains(event.target)) setOpen(false)
+        }
+        document.addEventListener('mousedown', onPointerDown)
+        return () => document.removeEventListener('mousedown', onPointerDown)
+      }, [open])
+
+      const selected = connections.find((c) => c.id === value)
+      const tree = buildFolderTree(folders, connections.map((c) => c.group ?? ''))
+      const rootConnections = connections.filter((c) => (c.group ?? '') === '')
+      const rootCollapsed = collapsed.__root__ === true
+
+      const rowStyle = {
+        display: 'flex', alignItems: 'center', gap: 6, width: '100%',
+        border: 'none', background: 'transparent', color: 'inherit',
+        cursor: 'pointer', textAlign: 'left', font: 'inherit',
+        padding: '5px 6px', borderRadius: theme.radius,
+      }
+
+      const pick = (id) => {
+        setOpen(false)
+        if (id !== value && typeof props.onChange === 'function') props.onChange(id)
+      }
+
+      const renderConnection = (conn, depth) => h('button', {
+        key: conn.id, type: 'button', title: connectionLabel(conn),
+        style: {
+          ...rowStyle,
+          paddingLeft: 6 + depth * 12,
+          background: conn.id === value ? theme.hover : 'transparent',
+        },
+        onClick: () => pick(conn.id),
+      },
+        h('span', { style: { width: 12, flexShrink: 0, fontSize: 10, opacity: 0.85 } }, conn.id === value ? '✓' : ''),
+        h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 } }, conn.name),
+        h('span', { style: { fontSize: 10, opacity: 0.5, flexShrink: 0 } }, `${conn.host}:${conn.port}`),
+      )
+
+      const renderFolder = (node) => {
+        const isCollapsed = collapsed[node.path] === true
+        const items = connections.filter((c) => (c.group ?? '') === node.path)
+        return h('div', { key: node.path },
+          h('button', {
+            type: 'button',
+            'aria-expanded': !isCollapsed && (node.children.length > 0 || items.length > 0),
+            style: { ...rowStyle, paddingLeft: 6 + node.depth * 12 },
+            onClick: () => setCollapsed((prev) => ({ ...prev, [node.path]: !isCollapsed })),
+          },
+            h(TreeChevron, {
+              open: !isCollapsed,
+              expandable: node.children.length > 0 || items.length > 0,
+            }),
+            h('span', { style: { flex: 1, fontSize: 12, opacity: 0.75, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, node.name),
+            h('span', { style: { fontSize: 10, opacity: 0.45, flexShrink: 0 } }, String(node.total)),
+          ),
+          isCollapsed
+            ? null
+            : h('div', null,
+                items.map((conn) => renderConnection(conn, node.depth + 1)),
+                node.children.map(renderFolder)),
+        )
+      }
+
+      return h('div', { ref: boxRef, style: { position: 'relative', flex: 1, minWidth: 0 } },
+        h('button', {
+          type: 'button',
+          disabled,
+          title: selected ? connectionLabel(selected) : '',
+          style: {
+            ...style.input,
+            display: 'flex', alignItems: 'center', gap: 6, width: '100%',
+            textAlign: 'left', cursor: disabled ? 'not-allowed' : 'pointer',
+            opacity: disabled ? 0.6 : 1,
+          },
+          onClick: () => setOpen((prev) => !prev),
+        },
+          // 选中值分两段：目录路径淡、连接名加粗，扫一眼就知道选的是哪个服务、哪个环境。
+          h('span', {
+            style: {
+              flex: 1, minWidth: 0, display: 'flex', alignItems: 'baseline', gap: 4,
+              overflow: 'hidden', whiteSpace: 'nowrap', fontSize: 13,
+            },
+          },
+            selected
+              ? [
+                  selected.group
+                    ? h('span', {
+                        key: 'path',
+                        style: { fontSize: 11, opacity: 0.55, overflow: 'hidden', textOverflow: 'ellipsis' },
+                      }, `${selected.group} /`)
+                    : null,
+                  h('span', {
+                    key: 'name',
+                    style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' },
+                  }, selected.name),
+                ]
+              : h('span', { style: { opacity: 0.7 } }, props.placeholder ?? '请选择连接'),
+          ),
+          h('span', { style: { fontSize: 10, opacity: 0.6 } }, open ? '▴' : '▾'),
+        ),
+        open
+          ? h('div', {
+              style: {
+                position: 'absolute', top: 'calc(100% + 4px)', left: 0, right: 0, zIndex: 40,
+                maxHeight: 320, overflowY: 'auto', padding: 4,
+                borderRadius: theme.radius, border: `1px solid ${theme.border}`,
+                // 用不透明的 bg-base：bg-layer-1 在深色主题下是半透明的，
+                // 会让下面的服务器信息透出来。
+                background: theme.surface, boxShadow: '0 8px 24px rgba(0,0,0,0.18)',
+              },
+            },
+              connections.length === 0
+                ? h('div', { style: { padding: '8px 6px', fontSize: 12, opacity: 0.6 } }, '暂无连接')
+                : null,
+              rootConnections.length > 0
+                ? h('div', { key: '__root__' },
+                    h('button', {
+                      type: 'button',
+                      'aria-expanded': !rootCollapsed,
+                      style: { ...rowStyle },
+                      onClick: () => setCollapsed((prev) => ({ ...prev, __root__: !rootCollapsed })),
+                    },
+                      h(TreeChevron, { open: !rootCollapsed, expandable: true }),
+                      h('span', { style: { flex: 1, fontSize: 11, opacity: 0.55 } }, '根目录'),
+                      h('span', { style: { fontSize: 10, opacity: 0.45 } }, String(rootConnections.length)),
+                    ),
+                    rootCollapsed ? null : rootConnections.map((conn) => renderConnection(conn, 0)),
+                  )
+                : null,
+              tree.map(renderFolder),
+            )
+          : null,
+      )
+    }
+
+    /** 顶层分区：连接管理 / 命令工作台 / 安全策略。所有 Hook 前置。 */
+    function MdbSection() {
+      const [state, setState] = react.useState({ status: 'loading' })
+      const [tab, setTab] = react.useState('browser')
+      // 数据库类型：驱动 tab 显示与连接过滤，默认 redis。
+      const [dbType, setDbType] = react.useState('redis')
+      const [notice, setNotice] = react.useState(undefined)
+      const [connections, setConnections] = react.useState([])
+      // 目录树：folders 为完整路径数组；folderScope 是当前选中的目录（'' = 根目录）。
+      const [folders, setFolders] = react.useState([])
+      const [folderScope, setFolderScope] = react.useState('')
+      const [showAllConnections, setShowAllConnections] = react.useState(false)
+      const [newFolder, setNewFolder] = react.useState(undefined)
+      const [renamingFolder, setRenamingFolder] = react.useState(undefined)
+      const [deletingFolder, setDeletingFolder] = react.useState('')
+      // 连接删除的两步确认：保存待确认的连接 id，切换标签页/选中项/开始编辑即失效。
+      const [confirmDeleteId, setConfirmDeleteId] = react.useState('')
+      // 默认展开：新目录建好就能看到子项，折叠状态按 path 记忆。
+      const [foldedFolders, setFoldedFolders] = react.useState({})
+      const [activeId, setActiveId] = react.useState('')
+      const [editing, setEditing] = react.useState(undefined)
+      const [drafts, setDrafts] = react.useState({})
+      const [saving, setSaving] = react.useState(false)
+      const [probingId, setProbingId] = react.useState('')
+      const [command, setCommand] = react.useState('')
+      const [history, setHistory] = react.useState([])
+      const [historyIndex, setHistoryIndex] = react.useState(-1)
+      const [result, setResult] = react.useState(undefined)
+      const [resultMode, setResultMode] = react.useState('raw')
+      const [running, setRunning] = react.useState(false)
+      const [elapsed, setElapsed] = react.useState(undefined)
+      const [catalog, setCatalog] = react.useState([])
+      const [showSuggest, setShowSuggest] = react.useState(true)
+      const [suggestIndex, setSuggestIndex] = react.useState(-1)
+      const [info, setInfo] = react.useState(undefined)
+      const [infoLoading, setInfoLoading] = react.useState(false)
+
+      const reload = react.useCallback(async () => {
+        const [described, connResult, cmdResult] = await Promise.all([
+          callBridge('/describe'),
+          callBridge('/connections'),
+          callBridge('/commands'),
+        ])
+        if (!described.ok) {
+          setState({ status: 'unavailable', message: described.message, code: described.code })
+          return
+        }
+        const list = connResult.ok ? (connResult.value?.connections ?? []) : []
+        setState({
+          status: 'ready',
+          enabled: described.value?.value?.enabled === true,
+          revision: described.value?.revision,
+          writable: described.writable !== false,
+        })
+        if (cmdResult.ok && Array.isArray(cmdResult.value)) setCatalog(cmdResult.value)
+        // 相同数据不换引用：后台静默刷新时避免 KeyBrowser 等子组件重复拉取。
+        setConnections((prev) => (JSON.stringify(prev) === JSON.stringify(list) ? prev : list))
+        const nextFolders = Array.isArray(connResult.value?.folders) ? connResult.value.folders : []
+        setFolders((prev) => (JSON.stringify(prev) === JSON.stringify(nextFolders) ? prev : nextFolders))
+      }, [])
+
+      const refreshInfo = react.useCallback(async (id) => {
+        if (!id) return
+        setInfoLoading(true)
+        const response = await callBridge('/server-info', { connectionId: id })
+        setInfoLoading(false)
+        if (response.ok) setInfo(response.value)
+        else setInfo({ error: response.message ?? '读取信息失败' })
+      }, [])
+
+      react.useEffect(() => { void reload() }, [reload])
+
+      // 切标签页时顺手重读一次：刚从连接管理切回来就能看到最新连接/目录。
+      react.useEffect(() => { void reload() }, [tab, reload])
+
+      /**
+       * 跨窗口同步：连接与目录也可能被别的窗口、设置页或另一个标签页改掉。
+       * 这里在窗口获得焦点、切回可见时立即重读，并在可见状态下每 8 秒静默轮询一次，
+       * 保证「任何一处改动，所有标签页的连接树一起变」。
+       */
+      react.useEffect(() => {
+        if (state.status !== 'ready') return undefined
+        const tick = () => { if (!document.hidden) void reload() }
+        const timer = window.setInterval(tick, 8000)
+        window.addEventListener('focus', tick)
+        document.addEventListener('visibilitychange', tick)
+        return () => {
+          window.clearInterval(timer)
+          window.removeEventListener('focus', tick)
+          document.removeEventListener('visibilitychange', tick)
+        }
+      }, [state.status, reload])
+
+      // 目录可能在别的窗口被删掉：把失效的选中目录回退到最近的现存祖先，避免停在空目录。
+      react.useEffect(() => {
+        if (folderScope === '') return
+        const known = new Set(folders)
+        if (known.has(folderScope)) return
+        const alive = folderAncestors(folderScope).filter((path) => known.has(path))
+        setFolderScope(alive.length > 0 ? alive[alive.length - 1] : '')
+      }, [folders, folderScope])
+
+      // 当前类型下的连接与选中项：切换类型时只看对应连接。
+      // 必须在下方引用它的 useEffect 之前声明，避免 TDZ 报错。
+      const typedConnections = react.useMemo(
+        () => connections.filter((c) => (c.type ?? 'redis') === dbType),
+        [connections, dbType],
+      )
+      // activeId 可能为空（首次加载）或不在当前类型里（如刚切了类型）：回退到该类型第一条。
+      // 必须先据此算出 effectiveActiveId，再用它取 active——否则 active 会因 activeId 为空
+      // 而始终是 undefined，KeyBrowser 拿到的 connection 为 undefined，readOnly 等属性全丢。
+      const effectiveActiveId = typedConnections.some((c) => c.id === activeId)
+        ? activeId
+        : (typedConnections[0]?.id ?? '')
+      const active = typedConnections.find((c) => c.id === effectiveActiveId)
+
+      react.useEffect(() => {
+        setInfo(undefined)
+        if (state.status === 'ready' && effectiveActiveId) void refreshInfo(effectiveActiveId)
+      }, [state.status, effectiveActiveId, refreshInfo])
+
+      // 离开当前上下文（换标签页/换连接/开始编辑）就撤掉「待确认删除」，防止误点第二次。
+      react.useEffect(() => { setConfirmDeleteId('') }, [tab, effectiveActiveId, editing])
+
+      // 稳定引用：KeyBrowser 的加载回调依赖 notify，避免每次提示都触发重新扫描。
+      const notify = react.useCallback((kind, text) => setNotice({ kind, text }), [])
+
+      const setDraft = (key, value) => {
+        setNotice(undefined)
+        setDrafts((prev) => ({ ...prev, [key]: value }))
+      }
+
+      /**
+       * 整体提交连接 + 目录：一次 mutate 写入，避免「连接已存、目录没存」的半保存。
+       * 密码由服务端按 id 合并，浏览器只送脱敏数据。
+       */
+      const persistLayout = async (nextList, nextFolders, successText, options = {}) => {
+        setSaving(true)
+        setNotice(undefined)
+        const response = await callBridge('/save-connections', {
+          connections: nextList,
+          folders: nextFolders,
+          expectedRevision: state.revision,
+        })
+        setSaving(false)
+        if (!response.ok) {
+          notify('error', response.message ?? '保存被拒绝')
+          if (response.code === 'rejected') await reload()
+          return false
+        }
+        // 目录操作不该丢掉正在编辑的连接草稿。
+        if (options.keepEditing !== true) {
+          setEditing(undefined)
+          setDrafts({})
+        }
+        if (successText) notify('success', successText)
+        await reload()
+        return true
+      }
+
+      /** 只改连接时沿用当前目录清单。 */
+      const persistConnections = (nextList, successText) => persistLayout(nextList, folders, successText)
+
+      const applyDraftToConnection = (base) => {
+        const result = { ...base }
+        for (const key of ['id', 'name', 'type', 'group', ...CONNECTION_FIELDS.map((f) => f.key), 'tls', 'readOnly', 'blockedCommands', 'allowedCommands']) {
+          if (!(key in drafts)) continue
+          let value = drafts[key]
+          if (CONNECTION_FIELDS.some((f) => f.key === key)) {
+            const parsed = Number(value)
+            if (!Number.isFinite(parsed)) { notify('error', `「${key}」必须是数字`); return undefined }
+            value = parsed
+          }
+          if (key === 'blockedCommands' || key === 'allowedCommands') value = parseList(value)
+          result[key] = value
+        }
+        if ('password' in drafts && drafts.password !== '') result.password = drafts.password
+        delete result.passwordSet
+        return result
+      }
+
+      const saveConnection = async () => {
+        // 新增草稿也是对象（id 为空串），必须按 id 判断，否则会走「更新」分支匹配不到任何连接，
+        // 结果是提示保存成功但什么都没写进去。
+        const isNew = !editing?.id
+        const merged = applyDraftToConnection(editing ?? {
+          id: `conn-${Date.now()}`, name: '', type: dbType, group: folderScope,
+          host: '127.0.0.1', port: 6379, db: 0,
+          username: '', tls: false, readOnly: true,
+          blockedCommands: DEFAULT_BLOCKED, allowedCommands: [],
+        })
+        if (!merged) return
+        if (!merged.name || !merged.host) { notify('error', '名称与主机不能为空'); return }
+        try {
+          merged.group = normalizeFolderPath(merged.group ?? '')
+        } catch (error) {
+          notify('error', error.message ?? String(error)); return
+        }
+        const nextList = isNew
+          ? [...connections, merged]
+          : connections.map((c) => (c.id === editing.id ? { ...merged, id: editing.id } : c))
+        if (isNew && nextList.some((c, i) => i < nextList.length - 1 && c.id === merged.id)) {
+          notify('error', '连接 ID 重复'); return
+        }
+        const saved = await persistLayout(nextList, folders, isNew ? '连接已添加' : '连接已保存')
+        if (saved && isNew) {
+          setFolderScope(merged.group ?? '')
+          setShowAllConnections(false)
+          setActiveId(merged.id)
+        }
+      }
+
+      const saveSecurity = async () => {
+        if (!active) { notify('error', '请先选择连接'); return }
+        const nextList = connections.map((c) => {
+          if (c.id !== active.id) return c
+          const next = { ...c }
+          if ('blockedCommands' in drafts) next.blockedCommands = parseList(drafts.blockedCommands)
+          if ('allowedCommands' in drafts) next.allowedCommands = parseList(drafts.allowedCommands)
+          delete next.passwordSet
+          return next
+        })
+        if (!('blockedCommands' in drafts) && !('allowedCommands' in drafts)) {
+          notify('info', '没有需要保存的修改'); return
+        }
+        await persistConnections(nextList, '安全策略已保存')
+      }
+
+      /**
+       * 键值浏览「确认开启编辑/删除」时联动把连接切为可写：
+       * 一步到位，免得用户还要跑去「连接管理」再改一次只读。
+       * 改动会持久化（走 save-connections 合并密码），并刷新连接列表。
+       */
+      const makeConnectionWritable = react.useCallback(async (id) => {
+        const target = connections.find((c) => c.id === id)
+        if (!target) return false
+        if (target.readOnly === false) return true
+        const nextList = connections.map((c) => {
+          if (c.id !== id) return c
+          const copy = { ...c }
+          delete copy.passwordSet
+          copy.readOnly = false
+          return copy
+        })
+        const response = await callBridge('/save-connections', {
+          connections: nextList,
+          expectedRevision: state.revision,
+        })
+        if (!response.ok) return false
+        await reload()
+        return true
+      }, [connections, state.revision, reload])
+
+      const deleteConnection = async (id) => {
+        const nextList = connections.filter((c) => c.id !== id).map((c) => {
+          const copy = { ...c }
+          delete copy.passwordSet
+          return copy
+        })
+        await persistConnections(nextList, '连接已删除')
+        if (editing?.id === id) setEditing(undefined)
+      }
+
+      /* ---------------- 目录操作（任意层级） ---------------- */
+
+      const folderTree = react.useMemo(
+        () => buildFolderTree(folders, typedConnections.map((c) => c.group ?? '')),
+        [folders, typedConnections],
+      )
+
+      const startNewFolder = (parent) => {
+        setNotice(undefined)
+        setNewFolder({ parent: parent ?? folderScope, name: '' })
+        setRenamingFolder(undefined)
+      }
+
+      /** 新建目录：允许直接输入 a/b 一次建多层，但路径必须合法且不重名。 */
+      const createFolder = async () => {
+        if (!newFolder) return
+        try {
+          const name = normalizeFolderPath(newFolder.name)
+          if (name === '') { notify('error', '请输入目录名'); return }
+          const path = normalizeFolderPath(newFolder.parent ? `${newFolder.parent}/${name}` : name)
+          if (folders.includes(path)) { notify('error', `目录「${path}」已存在`); return }
+          const nextFolders = expandFolderPaths([...folders, path])
+          const ok = await persistLayout(connections, nextFolders, `已创建目录「${path}」`, { keepEditing: true })
+          if (ok) {
+            setNewFolder(undefined)
+            setFolderScope(path)
+            setShowAllConnections(false)
+            // 确保新建的目录链是展开的。
+            setFoldedFolders((prev) => {
+              const next = { ...prev }
+              for (const item of folderAncestors(path)) delete next[item]
+              return next
+            })
+          }
+        } catch (error) {
+          notify('error', error instanceof Error ? error.message : String(error))
+        }
+      }
+
+      /** 重命名目录：整段前缀改写，子目录与连接一起迁移。 */
+      const renameFolder = async () => {
+        if (!renamingFolder) return
+        const from = renamingFolder.path
+        try {
+          const name = normalizeFolderPath(renamingFolder.name)
+          if (name === '' || name.includes('/')) throw new Error('请输入不含 / 的目录名')
+          const parent = folderParent(from)
+          const to = parent ? `${parent}/${name}` : name
+          if (to === from) { setRenamingFolder(undefined); return }
+          if (folders.includes(to)) throw new Error(`目录「${to}」已存在`)
+          const prefix = `${from}/`
+          const nextFolders = expandFolderPaths(folders.map((folder) => {
+            if (folder === from) return to
+            if (folder.startsWith(prefix)) return `${to}/${folder.slice(prefix.length)}`
+            return folder
+          }))
+          const remap = (group) => {
+            if (group === from) return to
+            if (group.startsWith(prefix)) return `${to}/${group.slice(prefix.length)}`
+            return group
+          }
+          const nextConns = connections.map((c) => {
+            const group = c.group ?? ''
+            const nextGroup = remap(group)
+            return nextGroup === group ? c : { ...c, group: nextGroup }
+          })
+          const ok = await persistLayout(nextConns, nextFolders, `目录已重命名为「${to}」`, { keepEditing: true })
+          if (ok) {
+            setRenamingFolder(undefined)
+            if (folderScope === from) setFolderScope(to)
+            else if (folderScope.startsWith(prefix)) setFolderScope(`${to}/${folderScope.slice(prefix.length)}`)
+            if (editing && remap(editing.group ?? '') !== (editing.group ?? '')) {
+              setEditing((prev) => (prev ? { ...prev, group: remap(prev.group ?? '') } : prev))
+            }
+          }
+        } catch (error) {
+          notify('error', error instanceof Error ? error.message : String(error))
+        }
+      }
+
+      /**
+       * 删除目录：子目录一并删除，里面的连接上移到父目录（不删数据）。
+       * 这是最保守的语义——目录只是分组，误删目录不该连带丢连接配置。
+       */
+      const deleteFolder = async (path) => {
+        const prefix = `${path}/`
+        const parent = folderParent(path)
+        const nextFolders = folders.filter((folder) => folder !== path && !folder.startsWith(prefix))
+        let moved = 0
+        const nextConns = connections.map((c) => {
+          const group = c.group ?? ''
+          if (group === path || group.startsWith(prefix)) {
+            moved += 1
+            return { ...c, group: parent }
+          }
+          return c
+        })
+        const text = moved > 0
+          ? `已删除目录「${path}」，${moved} 个连接移到「${parent || '根目录'}」`
+          : `已删除目录「${path}」`
+        const ok = await persistLayout(nextConns, nextFolders, text, { keepEditing: true })
+        if (ok) {
+          setDeletingFolder('')
+          if (folderScope === path || folderScope.startsWith(prefix)) setFolderScope(parent)
+          if (editing && ((editing.group ?? '') === path || (editing.group ?? '').startsWith(prefix))) {
+            setEditing((prev) => (prev ? { ...prev, group: parent } : prev))
+          }
+        }
+      }
+
+      /** 当前目录下直接包含的连接（「显示全部」时不过滤）。 */
+      const visibleConnections = showAllConnections
+        ? typedConnections
+        : typedConnections.filter((c) => (c.group ?? '') === folderScope)
+      const currentFolderNode = showAllConnections ? undefined : findFolderNode(folderTree, folderScope)
+      const subFolders = currentFolderNode?.children ?? []
+
+      const toggleEnabled = async (next) => {
+        setNotice(undefined)
+        const response = await callBridge('/mutate', {
+          ops: [{ op: 'set', path: ['enabled'], value: next }],
+          expectedRevision: state.revision,
+        })
+        if (response.ok) await reload()
+        else notify('error', response.message ?? '保存被拒绝')
+      }
+
+      const probe = async (id) => {
+        setProbingId(id)
+        setNotice(undefined)
+        const response = await callBridge('/probe', { connectionId: id })
+        setProbingId('')
+        if (!response.ok) { notify('error', response.message ?? '测试失败'); return }
+        const v = response.value ?? {}
+        notify(
+          v.reachable ? 'success' : 'error',
+          v.reachable
+            ? `连接成功 · 版本 ${v.version || '?'} · ${v.latencyMs ?? '-'}ms`
+            : (v.message ?? '连接失败'),
+        )
+        if (v.reachable) void refreshInfo(id)
+      }
+
+      const syntax = checkSyntax(command, catalog)
+      const suggestions = showSuggest ? suggestCommands(command, catalog) : []
+      const blockedKey = (() => {
+        const tokens = command.trim().toUpperCase().split(/\s+/).filter(Boolean)
+        if (tokens.length === 0) return ''
+        return catalog.find((c) => c.name === tokens[0])?.group === 'danger' ? tokens[0] : ''
+      })()
+
+      const runCommand = async () => {
+        const text = command.trim()
+        if (!text) { notify('error', '请输入命令'); return }
+        if (!effectiveActiveId) { notify('error', '请先选择连接'); return }
+        // 语法闸门：拼错命令或参数个数不对时，绝不发到服务端（防手误）。
+        const verdict = checkSyntax(text, catalog)
+        if (catalog.length > 0 && !verdict.ok) {
+          notify('error', verdict.reason || '命令语法不正确')
+          return
+        }
+        setRunning(true)
+        setNotice(undefined)
+        setResult(undefined)
+        setShowSuggest(false)
+        const started = Date.now()
+        const response = await callBridge('/execute', { connectionId: effectiveActiveId, command: text })
+        setRunning(false)
+        setElapsed(Date.now() - started)
+        const trimmed = { command: text, at: new Date().toLocaleTimeString(), ok: response.ok }
+        setHistory((prev) => [trimmed, ...prev.filter((h) => h.command !== text)].slice(0, 50))
+        setHistoryIndex(-1)
+        if (!response.ok) {
+          setResult({ error: response.message ?? '执行失败' })
+          notify('error', response.message ?? '执行失败')
+          return
+        }
+        setResult({ value: response.value })
+      }
+
+      const pickHistory = (delta) => {
+        if (history.length === 0) return
+        const next = Math.min(history.length - 1, Math.max(0, historyIndex + delta))
+        setHistoryIndex(next)
+        setCommand(history[next]?.command ?? '')
+        setShowSuggest(false)
+      }
+
+      const applySuggestion = (item) => {
+        setCommand(`${item.name} `)
+        setShowSuggest(false)
+        setSuggestIndex(-1)
+      }
+
+      const onCommandKeyDown = (e) => {
+        if (e.key === 'ArrowDown' && suggestions.length > 0) {
+          e.preventDefault()
+          setShowSuggest(true)
+          setSuggestIndex((prev) => (prev + 1) % suggestions.length)
+          return
+        }
+        if (e.key === 'ArrowUp' && suggestions.length > 0) {
+          e.preventDefault()
+          setShowSuggest(true)
+          setSuggestIndex((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1))
+          return
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          // 有高亮候选时先补全命令，不直接执行，避免误执行。
+          if (showSuggest && suggestIndex >= 0 && suggestions[suggestIndex]) {
+            applySuggestion(suggestions[suggestIndex])
+          } else {
+            void runCommand()
+          }
+          return
+        }
+        if (e.key === 'Escape') { setShowSuggest(false); setSuggestIndex(-1); return }
+        if (e.key === 'Tab' && suggestions.length > 0) {
+          e.preventDefault()
+          applySuggestion(suggestions[Math.max(0, suggestIndex)] ?? suggestions[0])
+        }
+      }
+
+      const startNew = (group) => {
+        setEditing({ id: '', name: '', type: dbType, group: group ?? folderScope,
+          host: '127.0.0.1', port: 6379, username: '', db: 0,
+          tls: false, readOnly: true, blockedCommands: DEFAULT_BLOCKED, allowedCommands: [] })
+        setDrafts({})
+        setNotice(undefined)
+      }
+
+      const startEdit = (conn) => {
+        setEditing({ ...conn })
+        setDrafts({})
+        setNotice(undefined)
+      }
+
+      // 所有 Hook 已声明完毕，下面才允许提前 return。
+      if (state.status === 'loading') {
+        return h('div', { style: style.section }, '正在读取 Redis 连接…')
+      }
+      if (state.status === 'unavailable') {
+        return h(
+          'div',
+          { style: style.section },
+          h('p', { style: { margin: '0 0 8px', fontWeight: 600 } }, '暂时无法读取连接配置'),
+          h('p', { style: style.hint }, state.message ?? '未知原因'),
+        )
+      }
+
+      const noticeColor = notice?.kind === 'error' ? '#f66' : notice?.kind === 'warn' ? '#d99b00' : notice?.kind === 'success' ? '#5c5' : undefined
+      // 密码是否已配置：服务端已把凭据库里的状态折算成 passwordSet，
+      // 密码本身不再经过 settings 描述符。
+      const secretFor = (id) => (state.connections ?? []).some((c) => c?.id === id && c.passwordSet === true)
+
+      const tabButton = (key, label) => h(
+        'button',
+        {
+          type: 'button',
+          key,
+          style: {
+            ...style.tab,
+            fontWeight: tab === key ? 700 : 400,
+            border: tab === key ? `1px solid ${theme.primary}` : style.button.border,
+            background: tab === key ? theme.primary : 'transparent',
+            color: tab === key ? theme.primaryText : theme.text,
+          },
+          onClick: () => setTab(key),
+        },
+        label,
+      )
+
+      /** 小号按钮：目录树工具条/行内操作用，不抢主按钮的视觉权重。 */
+      const miniButton = { ...style.button, minHeight: 24, padding: '2px 8px', fontSize: 11 }
+      const folderRowStyle = {
+        display: 'flex', alignItems: 'center', gap: 4, padding: '4px 4px',
+        borderRadius: theme.radius, cursor: 'pointer', fontSize: 12,
+      }
+      const iconButton = {
+        border: 'none', background: 'transparent', color: 'inherit', opacity: 0.55,
+        cursor: 'pointer', padding: '0 3px', fontSize: 12, lineHeight: 1.2,
+      }
+
+      /** 目录下直接包含的连接（当前类型），用于左侧目录树展开后直挂连接。 */
+      const connectionsInFolder = (groupPath) =>
+        typedConnections.filter((c) => (c.group ?? '') === groupPath)
+
+      const rootConnections = connectionsInFolder('')
+      const rootOpen = foldedFolders[''] !== true
+
+      /**
+       * 左侧目录树里的一条连接：缩进比所属目录再深一级，点击即选中。
+       * 与右侧卡片行共用同一份选中/编辑/测试/删除交互。
+       */
+      const renderFolderConnection = (conn, depth) => {
+        const selected = conn.id === effectiveActiveId
+        return h('div', {
+          key: conn.id,
+          style: {
+            ...folderRowStyle,
+            paddingLeft: 4 + depth * 12 + 12,
+            background: selected ? theme.hover : 'transparent',
+            cursor: 'pointer',
+            fontSize: 11,
+          },
+          title: `${connectionLabel(conn)} · ${conn.host}:${conn.port} DB${conn.db}`,
+          onClick: () => {
+            setActiveId(conn.id)
+            // 右侧按所在目录过滤：切到该连接所属目录，右侧才会渲染它的卡片详情。
+            setFolderScope(conn.group ?? '')
+            setShowAllConnections(false)
+            setNotice(undefined)
+          },
+        },
+          h(TreeChevron, { expandable: false }),
+          h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, conn.name),
+          h('span', { style: { fontSize: 10, opacity: 0.5, flexShrink: 0 } }, conn.readOnly ? '只读' : '可写'),
+        )
+      }
+
+      /**
+       * 目录行：缩进用 depth 计算，展开状态按 path 记忆。
+       * 行内动作（新建连接 / 新建子目录 / 重命名 / 删除）都 stopPropagation，避免顺带切换选中目录。
+       */
+      const renderFolderNode = (node) => {
+        const open = foldedFolders[node.path] !== true
+        const selected = !showAllConnections && folderScope === node.path
+        const renamingThis = renamingFolder?.path === node.path
+        const directConns = connectionsInFolder(node.path)
+        // 直挂连接也算可展开内容：以前只有子目录才有箭头，只剩连接的目录无法折叠。
+        const expandable = node.children.length > 0 || directConns.length > 0
+        return h('div', { key: node.path },
+          h('div', {
+            'aria-expanded': expandable ? open : undefined,
+            style: {
+              ...folderRowStyle,
+              paddingLeft: 4 + node.depth * 12,
+              background: selected ? theme.hover : 'transparent',
+            },
+            title: node.path,
+            onClick: () => {
+              setFolderScope(node.path); setShowAllConnections(false); setNotice(undefined)
+              // 像 DBeaver 一样：点目录行本身就是展开；收起仍走箭头，避免误折叠。
+              if (expandable && !open) setFoldedFolders((prev) => ({ ...prev, [node.path]: false }))
+            },
+          },
+            h('span', {
+              style: { display: 'inline-flex', flexShrink: 0, cursor: expandable ? 'pointer' : 'default' },
+              onClick: (e) => {
+                if (!expandable) return
+                e.stopPropagation()
+                setFoldedFolders((prev) => ({ ...prev, [node.path]: open }))
+              },
+            }, h(TreeChevron, { open, expandable })),
+            renamingThis
+              ? h('span', { style: { flex: 1, display: 'flex', gap: 3 }, onClick: (e) => e.stopPropagation() },
+                  h('input', {
+                    style: { ...style.input, minHeight: 24, padding: '2px 6px', fontSize: 12 },
+                    value: renamingFolder.name, autoFocus: true,
+                    onChange: (e) => setRenamingFolder({ ...renamingFolder, name: e.target.value }),
+                    onKeyDown: (e) => {
+                      if (e.key === 'Enter') { e.preventDefault(); void renameFolder() }
+                      if (e.key === 'Escape') setRenamingFolder(undefined)
+                    },
+                  }),
+                  h('button', { type: 'button', style: miniButton, onClick: () => void renameFolder() }, '存'),
+                  h('button', { type: 'button', style: miniButton, onClick: () => setRenamingFolder(undefined) }, '×'),
+                )
+              : h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, node.name),
+            !renamingThis && node.total > 0
+              ? h('span', { style: { fontSize: 10, opacity: 0.5, flexShrink: 0 } }, String(node.total))
+              : null,
+            h('span', { style: { display: 'flex', flexShrink: 0 }, onClick: (e) => e.stopPropagation() },
+              h('button', { type: 'button', style: iconButton, title: '在此新建连接',
+                disabled: !state.writable, onClick: () => startNew(node.path) }, '🔗'),
+              h('button', { type: 'button', style: iconButton, title: '新建子目录',
+                onClick: () => startNewFolder(node.path) }, '＋'),
+              h('button', { type: 'button', style: iconButton, title: '重命名',
+                onClick: () => setRenamingFolder({ path: node.path, name: node.name }) }, '✎'),
+              h('button', { type: 'button', style: { ...iconButton, color: '#e07a7a' }, title: '删除目录',
+                onClick: () => setDeletingFolder(node.path) }, '✕'),
+            ),
+          ),
+          open && directConns.length > 0
+            ? h('div', null, directConns.map((conn) => renderFolderConnection(conn, node.depth + 1)))
+            : null,
+          open && node.children.length > 0 ? h('div', null, node.children.map(renderFolderNode)) : null,
+        )
+      }
+
+      /** 服务器信息卡片：关键指标优先展示连接数相关。 */
+      const infoCard = () => {
+        if (infoLoading && info === undefined) {
+          return h('div', { style: { ...style.card, cursor: 'default' } }, '正在读取服务器信息…')
+        }
+        if (!info || info.error) {
+          return h('div', { style: { ...style.card, cursor: 'default' } },
+            h('span', { style: { fontSize: 12, opacity: 0.7 } }, info?.error ?? '暂无服务器信息'),
+            h('button', { type: 'button', style: { ...style.button, marginLeft: 10 },
+              onClick: () => void refreshInfo(effectiveActiveId) }, '刷新'),
+          )
+        }
+        const items = [
+          ['当前连接数', info.connectedClients],
+          ['最大连接数', info.maxClients],
+          ['数据库键数', info.dbSize],
+          ['命中率', info.hitRatePercent !== undefined ? `${info.hitRatePercent}%` : undefined],
+          ['已用内存', info.usedMemory ?? humanBytes(info.usedMemoryBytes)],
+          ['最大内存', info.maxMemory === '0B' ? '不限' : info.maxMemory],
+          ['版本', info.version],
+          ['运行天数', info.uptimeDays],
+          ['累计连接', info.totalConnectionsReceived],
+          ['角色', info.role],
+        ]
+        return h('div', { style: { ...style.card, cursor: 'default', marginBottom: 14 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', marginBottom: 10 } },
+            h('strong', { style: { fontSize: 13 } }, '服务器信息'),
+            h('span', { style: { fontSize: 12, opacity: 0.6, marginLeft: 8 } },
+              info.collectedAt ? `更新于 ${new Date(info.collectedAt).toLocaleTimeString()}` : ''),
+            h('button', { type: 'button', style: { ...style.button, marginLeft: 'auto', minHeight: 24 },
+              disabled: infoLoading, onClick: () => void refreshInfo(effectiveActiveId) },
+              infoLoading ? '刷新中…' : '刷新'),
+          ),
+          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0,1fr))', gap: '8px 16px' } },
+            items.map(([label, value]) => h('div', { key: label, style: { display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12 } },
+              h('span', { style: { opacity: 0.65 } }, label),
+              h('span', { style: { fontWeight: 600, fontFamily: 'monospace' } }, value === undefined ? '-' : String(value)),
+            )),
+          ),
+        )
+      }
+
+      return h(
+        'div',
+        { style: { ...style.section, padding: '16px 18px 24px' } },
+        // 数据库类型选择：决定下方显示哪些 tab 与连接；当前默认 Redis。
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12 } },
+          h('label', { style: { ...style.label, marginBottom: 0, flexShrink: 0 } }, '数据库类型'),
+          h('select', {
+            style: { ...style.input, width: 'auto', flex: '0 0 160px' },
+            value: dbType,
+            onChange: (e) => {
+              setDbType(e.target.value)
+              // 切类型后 tab 不一定还有意义，回到浏览页让内容重新按类型渲染。
+              setTab('browser')
+              setNotice(undefined)
+            },
+          }, DB_TYPE_OPTIONS.map((t) => h('option', { key: t.value, value: t.value }, t.label))),
+          h('span', { style: { fontSize: 12, opacity: 0.65 } },
+            `${typedConnections.length} 个连接`),
+        ),
+        h('div', { style: { display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' } },
+          tabButton('browser', '键值浏览'),
+          tabButton('workbench', '命令工作台'),
+          tabButton('connections', '连接管理'),
+          tabButton('security', '安全策略'),
+        ),
+        notice ? h('div', { style: { fontSize: 12, color: noticeColor, marginBottom: 10 } }, notice.text) : null,
+
+        // tab 切换用 CSS 隐藏而不是条件卸载：去「连接管理」改连接只读再回来时，
+        // 写开关状态得以保留，不必重新确认一次。
+        h('div', { style: tab === 'browser' ? undefined : { display: 'none' } },
+          h(KeyBrowser, {
+            key: `browser-${dbType}-${effectiveActiveId}`,
+            connectionId: effectiveActiveId,
+            connection: active,
+            connections: typedConnections,
+            folders,
+            onSelectConnection: setActiveId,
+            notify,
+            makeWritable: makeConnectionWritable,
+          })),
+        tab === 'workbench'
+          ? h('div', null,
+              h('div', { style: { ...style.row, display: 'flex', gap: 8, alignItems: 'center' } },
+                h('label', { style: { ...style.label, marginBottom: 0, flexShrink: 0 } }, '连接'),
+                h(ConnectionPicker, {
+                  connections: typedConnections,
+                  folders,
+                  value: effectiveActiveId,
+                  disabled: typedConnections.length === 0,
+                  onChange: (id) => { setActiveId(id); setResult(undefined) },
+                }),
+                h('button', { type: 'button', style: style.button, disabled: !effectiveActiveId || probingId === effectiveActiveId,
+                  onClick: () => void probe(effectiveActiveId) }, probingId === effectiveActiveId ? '测试中…' : '测试连接'),
+              ),
+              infoCard(),
+              h('div', { style: { ...style.row, display: 'flex', gap: 8, alignItems: 'flex-end', position: 'relative' } },
+                h('div', { style: { flex: 1, position: 'relative' } },
+                  h('label', { style: style.label }, '命令'),
+                  h('input', {
+                    style: {
+                      ...style.mono,
+                      borderColor: command.trim() && catalog.length > 0 && !syntax.ok ? '#e66' : undefined,
+                    },
+                    placeholder: '输入命令，如 GET mykey / HGETALL user:1，Tab 补全联想',
+                    value: command,
+                    onChange: (e) => { setCommand(e.target.value); setShowSuggest(true); setSuggestIndex(-1) },
+                    onFocus: () => setShowSuggest(true),
+                    onKeyDown: onCommandKeyDown,
+                    onBlur: () => setShowSuggest(false),
+                  }),
+                  suggestions.length > 0
+                    ? h('div', {
+                        style: {
+                          position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 20,
+                          marginTop: 4, borderRadius: 6, overflow: 'hidden',
+                          border: `1px solid ${theme.border}`,
+                          background: theme.panel,
+                          boxShadow: '0 8px 24px rgba(0,0,0,0.18)',
+                        },
+                      }, suggestions.map((item, idx) => h('button', {
+                        type: 'button', key: item.name,
+                        style: {
+                          display: 'flex', justifyContent: 'space-between', gap: 12, width: '100%',
+                          padding: '6px 10px', border: 'none',
+                          background: idx === suggestIndex ? theme.hover : 'transparent',
+                          color: 'inherit', fontSize: 12, cursor: 'pointer', textAlign: 'left', fontFamily: 'monospace',
+                        },
+                        // mousedown 只阻止输入框失焦；填充统一走 click，
+                        // 避免宿主 webview 下 mousedown 阶段立即重渲染导致只有个别行生效。
+                        onMouseDown: (e) => e.preventDefault(),
+                        onClick: () => applySuggestion(item),
+                      },
+                        h('span', null, item.name),
+                        h('span', { style: { opacity: 0.6, fontFamily: 'inherit' } }, item.hint),
+                      )))
+                    : null,
+                ),
+                h('button', { type: 'button', style: style.button, disabled: historyIndex <= 0,
+                  onClick: () => pickHistory(1) }, '↑'),
+                h('button', { type: 'button', style: style.button, disabled: historyIndex < 0 || historyIndex >= history.length - 1,
+                  onClick: () => pickHistory(-1) }, '↓'),
+                h('button', {
+                  type: 'button',
+                  style: { ...style.primary, opacity: (running || (catalog.length > 0 && !syntax.ok)) ? 0.5 : 1 },
+                  disabled: running || !effectiveActiveId || (catalog.length > 0 && !syntax.ok),
+                  onClick: () => void runCommand(),
+                }, running ? '执行中…' : '执行'),
+              ),
+              command.trim() && catalog.length > 0 && !syntax.ok
+                ? h('p', { style: { ...style.hint, color: '#f66', marginTop: 6 } }, `语法检查：${syntax.reason || '无法识别的命令'}`)
+                : blockedKey
+                  ? h('p', { style: { ...style.hint, color: '#eaa', marginTop: 6 } }, `⚠ ${blockedKey} 属于高危命令，服务端默认拒绝执行`)
+                  : h('p', { style: style.hint },
+                      '命令经过语法检查 → 白名单 → 黑名单 → 只读四道闸；语法错误或禁止的命令不会发送到 Redis。'),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, margin: '12px 0 6px' } },
+                h('span', { style: { fontSize: 12, opacity: 0.7 } }, '结果格式'),
+                ['raw', 'json', 'table', 'hex'].map((mode) => h('button', {
+                  type: 'button', key: mode,
+                  style: { ...style.button, fontWeight: resultMode === mode ? 700 : 400,
+                    border: resultMode === mode ? `1px solid ${theme.primary}` : style.button.border },
+                  onClick: () => setResultMode(mode),
+                }, { raw: '原始', json: 'JSON', table: '表格', hex: '十六进制' }[mode])),
+                elapsed !== undefined ? h('span', { style: { fontSize: 12, opacity: 0.65, marginLeft: 'auto' } }, `耗时 ${elapsed}ms`) : null,
+              ),
+              h('pre', { style: style.output },
+                result === undefined
+                  ? '执行命令后，结果会显示在这里。'
+                  : (result.error ? `错误：${result.error}` : formatValue(result.value, resultMode))),
+              history.length > 0
+                ? h('div', { style: { marginTop: 12 } },
+                    h('label', { style: style.label }, '历史命令'),
+                    h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6 } },
+                      history.slice(0, 12).map((item, i) => h('button', {
+                        type: 'button', key: `${item.at}-${i}`,
+                        style: { ...style.button, borderColor: item.ok ? undefined : 'rgba(220,80,80,0.5)' },
+                        onClick: () => { setCommand(item.command); setShowSuggest(false) },
+                      }, item.command)),
+                    ),
+                  )
+                : null,
+            )
+
+          : tab === 'connections'
+            ? h('div', null,
+                h('div', { style: { ...style.row, display: 'flex', alignItems: 'center', gap: 8 } },
+                  h('label', { style: { ...style.label, marginBottom: 0, flex: 1 } }, '启用 Redis 能力'),
+                  h('input', { type: 'checkbox', checked: state.enabled, disabled: !state.writable,
+                    onChange: (e) => void toggleEnabled(e.target.checked) }),
+                ),
+                h('p', { style: style.hint }, '关闭时不会建立任何连接。'),
+                h('div', { style: { display: 'flex', gap: 14, alignItems: 'flex-start' } },
+                  /* 左：目录树（任意层级） */
+                  h('div', { style: { flex: '0 0 240px', maxWidth: 240, borderRight: `1px solid ${theme.border}`, paddingRight: 10 } },
+                    h('div', { style: { display: 'flex', alignItems: 'center', marginBottom: 6 } },
+                      h('strong', { style: { fontSize: 12 } }, '目录'),
+                      h('button', { type: 'button', style: { ...miniButton, marginLeft: 'auto' },
+                        disabled: !state.writable, onClick: () => startNewFolder(folderScope) }, '＋ 新建'),
+                    ),
+                    h('div', {
+                      'aria-expanded': rootConnections.length > 0 ? rootOpen : undefined,
+                      style: { ...folderRowStyle, paddingLeft: 4,
+                        background: !showAllConnections && folderScope === '' ? theme.hover : 'transparent' },
+                      onClick: () => {
+                        setFolderScope(''); setShowAllConnections(false)
+                        if (!rootOpen) setFoldedFolders((prev) => ({ ...prev, '': false }))
+                      },
+                    },
+                      h('span', {
+                        style: { display: 'inline-flex', flexShrink: 0, cursor: rootConnections.length ? 'pointer' : 'default' },
+                        onClick: (e) => {
+                          if (!rootConnections.length) return
+                          e.stopPropagation()
+                          setFoldedFolders((prev) => ({ ...prev, '': rootOpen }))
+                        },
+                      }, h(TreeChevron, { open: rootOpen, expandable: rootConnections.length > 0 })),
+                      h('span', { style: { flex: 1 } }, '根目录'),
+                      h('span', { style: { fontSize: 10, opacity: 0.5, flexShrink: 0 } },
+                        String(rootConnections.length)),
+                      h('span', { style: { display: 'flex', flexShrink: 0 }, onClick: (e) => e.stopPropagation() },
+                        h('button', { type: 'button', style: iconButton, title: '在此新建连接',
+                          disabled: !state.writable, onClick: () => startNew('') }, '🔗'),
+                      ),
+                    ),
+                    rootOpen && rootConnections.length > 0
+                      ? h('div', null, rootConnections.map((conn) => renderFolderConnection(conn, 1)))
+                      : null,
+                    folderTree.length === 0
+                      ? h('p', { style: { ...style.hint, paddingLeft: 4 } }, '还没有目录')
+                      : folderTree.map(renderFolderNode),
+                    newFolder
+                      ? h('div', { style: { marginTop: 8, padding: 8, border: `1px solid ${theme.border}`, borderRadius: theme.radius } },
+                          h('div', { style: { fontSize: 11, opacity: 0.7, marginBottom: 4 } },
+                            `在「${newFolder.parent || '根目录'}」下新建`),
+                          h('input', {
+                            style: { ...style.input, marginBottom: 6, minHeight: 28 },
+                            placeholder: '目录名，可用 / 建多层',
+                            value: newFolder.name, autoFocus: true,
+                            onChange: (e) => setNewFolder({ ...newFolder, name: e.target.value }),
+                            onKeyDown: (e) => {
+                              if (e.key === 'Enter') { e.preventDefault(); void createFolder() }
+                              if (e.key === 'Escape') setNewFolder(undefined)
+                            },
+                          }),
+                          h('div', { style: { display: 'flex', gap: 6 } },
+                            h('button', { type: 'button', style: { ...style.primary, minHeight: 26 },
+                              onClick: () => void createFolder() }, '创建'),
+                            h('button', { type: 'button', style: { ...style.button, minHeight: 26 },
+                              onClick: () => setNewFolder(undefined) }, '取消'),
+                          ),
+                        )
+                      : null,
+                    deletingFolder
+                      ? h('div', { style: { marginTop: 8, padding: 8, border: `1px solid ${theme.border}`, borderRadius: theme.radius, background: theme.panel } },
+                          h('div', { style: { fontSize: 11, lineHeight: 1.5 } }, `删除目录「${deletingFolder}」？`),
+                          h('div', { style: { fontSize: 11, opacity: 0.7, marginTop: 2, lineHeight: 1.5 } },
+                            `子目录一并删除；其中的连接会移到「${folderParent(deletingFolder) || '根目录'}」，不会删除连接。`),
+                          h('div', { style: { display: 'flex', gap: 6, marginTop: 6 } },
+                            h('button', { type: 'button', style: { ...style.danger, minHeight: 26 },
+                              disabled: saving, onClick: () => void deleteFolder(deletingFolder) }, '确认删除'),
+                            h('button', { type: 'button', style: { ...style.button, minHeight: 26 },
+                              onClick: () => setDeletingFolder('') }, '取消'),
+                          ),
+                        )
+                      : null,
+                  ),
+                  /* 右：当前目录的连接 */
+                  h('div', { style: { flex: 1, minWidth: 0 } },
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' } },
+                      h('strong', { style: { fontSize: 13 } }, showAllConnections ? '全部连接' : (folderScope || '根目录')),
+                      h('span', { style: { fontSize: 11, opacity: 0.6 } }, `${visibleConnections.length} 个连接`),
+                      h('button', { type: 'button', style: { ...miniButton, marginLeft: 'auto' },
+                        onClick: () => setShowAllConnections((prev) => !prev) },
+                        showAllConnections ? '只看当前目录' : '查看全部'),
+                      h('button', { type: 'button', style: miniButton, disabled: !state.writable,
+                        onClick: () => startNewFolder(folderScope) }, '新建子目录'),
+                      h('button', { type: 'button', style: style.primary, disabled: !state.writable,
+                        onClick: () => startNew(folderScope) }, '在此新建连接'),
+                    ),
+                    !showAllConnections && subFolders.length > 0
+                      ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 } },
+                          subFolders.map((child) => h('button', {
+                            key: child.path, type: 'button',
+                            style: { ...miniButton, display: 'inline-flex', alignItems: 'center', gap: 3 },
+                            onClick: () => setFolderScope(child.path),
+                          },
+                            h(TreeChevron, { expandable: true }),
+                            `${child.name} (${child.total})`)))
+                      : null,
+                    typedConnections.length === 0
+                      ? h('p', { style: style.hint },
+                          `当前类型（${DB_TYPE_OPTIONS.find((t) => t.value === dbType)?.label ?? dbType}）下暂无连接，点击「在此新建连接」。`)
+                      : visibleConnections.length === 0
+                        ? h('p', { style: style.hint },
+                            showAllConnections
+                              ? '暂无连接'
+                              : '此目录下没有直接的连接；可进入子目录查看，或点「在此新建连接」。')
+                        : visibleConnections.map((c) => h('div', {
+                          key: c.id,
+                          style: { ...style.card, borderColor: c.id === effectiveActiveId ? theme.primary : undefined },
+                          onClick: () => setActiveId(c.id),
+                        },
+                          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                            h('strong', { style: { fontSize: 13 } }, c.name),
+                            h('span', { style: { fontSize: 11, opacity: 0.55 } }, c.group || '根目录'),
+                            h('span', { style: { fontSize: 12, opacity: 0.7 } }, `${c.host}:${c.port} DB${c.db}`),
+                            h('span', { style: { marginLeft: 'auto', fontSize: 12, opacity: 0.7 } },
+                              c.readOnly ? '只读' : '可写'),
+                          ),
+                          h('div', { style: { display: 'flex', gap: 6, marginTop: 8, alignItems: 'center' } },
+                            h('button', { type: 'button', style: style.button,
+                              onClick: (e) => { e.stopPropagation(); startEdit(c) } }, '编辑'),
+                            h('button', { type: 'button', style: style.button, disabled: probingId === c.id,
+                              onClick: (e) => { e.stopPropagation(); void probe(c.id) } }, probingId === c.id ? '测试中…' : '测试'),
+                            // 删除连接会直接改配置，做两步确认，避免手滑点掉。
+                            h('button', { type: 'button', style: style.danger,
+                              onClick: (e) => {
+                                e.stopPropagation()
+                                if (confirmDeleteId !== c.id) { setConfirmDeleteId(c.id); notify('warn', `再次点击「确认删除」将删除连接「${c.name}」`); return }
+                                setConfirmDeleteId('')
+                                void deleteConnection(c.id)
+                              } }, confirmDeleteId === c.id ? '确认删除' : '删除'),
+                            confirmDeleteId === c.id
+                              ? h('span', { style: { fontSize: 11, opacity: 0.7 } }, '再点一次确认，或点其他连接取消')
+                              : null,
+                          ),
+                        )),
+                    editing
+                      ? h('div', { style: { marginTop: 14, paddingTop: 14, borderTop: `1px solid ${theme.border}` } },
+                          h('strong', { style: { fontSize: 13 } },
+                            editing.id ? `编辑：${editing.name}` : `新增连接 · ${editing.group || '根目录'}`),
+                          h('div', { style: { ...style.grid, marginTop: 10 } },
+                            h('div', null, h('label', { style: style.label }, '名称'),
+                              h('input', { style: style.input, value: 'name' in drafts ? drafts.name : (editing.name ?? ''),
+                                onChange: (e) => setDraft('name', e.target.value) })),
+                            h('div', null, h('label', { style: style.label }, '所在目录'),
+                              h('select', {
+                                style: style.input,
+                                value: 'group' in drafts ? drafts.group : (editing.group ?? ''),
+                                onChange: (e) => setDraft('group', e.target.value),
+                              },
+                                h('option', { value: '' }, '根目录'),
+                                folders.map((folder) => h('option', { key: folder, value: folder },
+                                  `${'　'.repeat(Math.max(0, folder.split('/').length - 1))}${folder.split('/').pop()}`)),
+                              )),
+                            h('div', null, h('label', { style: style.label }, '数据库类型'),
+                              h('select', {
+                                style: style.input, value: 'type' in drafts ? drafts.type : (editing.type ?? 'redis'),
+                                onChange: (e) => setDraft('type', e.target.value),
+                              }, DB_TYPE_OPTIONS.map((t) => h('option', { key: t.value, value: t.value }, t.label)))),
+                            CONNECTION_FIELDS.map((f) => h('div', { key: f.key },
+                              h('label', { style: style.label }, f.label),
+                              h('input', {
+                                style: style.input, type: f.number ? 'number' : 'text', placeholder: f.placeholder,
+                                value: f.key in drafts ? drafts[f.key] : (editing[f.key] ?? ''),
+                                onChange: (e) => setDraft(f.key, e.target.value),
+                              }),
+                            )),
+                          ),
+                          h('div', { style: style.row },
+                            h('label', { style: style.label }, '密码'),
+                            h('input', { style: style.input, type: 'password',
+                              placeholder: secretFor(editing.id) ? '已配置，留空表示不修改' : '选填',
+                              value: 'password' in drafts ? drafts.password : '',
+                              onChange: (e) => setDraft('password', e.target.value) }),
+                          ),
+                          h('div', { style: { ...style.row, display: 'flex', gap: 16, flexWrap: 'wrap' } },
+                            h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' } },
+                              h('input', { type: 'checkbox',
+                                checked: 'readOnly' in drafts ? drafts.readOnly : (editing.readOnly !== false),
+                                onChange: (e) => setDraft('readOnly', e.target.checked) }),
+                              '只读模式',
+                            ),
+                            h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' } },
+                              h('input', { type: 'checkbox',
+                                checked: 'tls' in drafts ? drafts.tls : editing.tls === true,
+                                onChange: (e) => setDraft('tls', e.target.checked) }),
+                              'TLS',
+                            ),
+                            h('span', { style: { fontSize: 12, opacity: 0.7, alignSelf: 'center' } },
+                              '键值浏览要编辑/删除键时，需在编辑连接里关闭只读'),
+                          ),
+                          h('div', { style: { display: 'flex', gap: 8, marginTop: 10 } },
+                            h('button', { type: 'button', style: style.primary, disabled: saving,
+                              onClick: () => void saveConnection() }, saving ? '保存中…' : '保存连接'),
+                            h('button', { type: 'button', style: style.button,
+                              onClick: () => { setEditing(undefined); setDrafts({}) } }, '取消'),
+                          ),
+                        )
+                      : null,
+                  ),
+                ),
+              )
+
+            : tab === 'security'
+            ? h('div', null,
+                !active
+                  ? h('p', { style: style.hint }, '请先在「连接管理」中添加连接。')
+                  : h('div', null,
+                      h('div', { style: { ...style.row, display: 'flex', alignItems: 'center', gap: 8 } },
+                        h('label', { style: { ...style.label, marginBottom: 0 } }, '当前连接'),
+                        h(ConnectionPicker, {
+                          connections: typedConnections,
+                          folders,
+                          value: effectiveActiveId,
+                          disabled: typedConnections.length === 0,
+                          onChange: (id) => setActiveId(id),
+                        }),
+                      ),
+                      h('div', { style: style.row },
+                        h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 } },
+                          h('input', { type: 'checkbox', checked: active.readOnly !== false, disabled: true }),
+                          '只读模式（在连接管理里编辑）',
+                        ),
+                      ),
+                      h('div', { style: style.row },
+                        h('label', { style: style.label }, '高危命令黑名单（当前连接）'),
+                        h('textarea', { style: style.textarea, value: 'blockedCommands' in drafts ? drafts.blockedCommands : listText(active.blockedCommands),
+                          onChange: (e) => setDraft('blockedCommands', e.target.value) }),
+                      ),
+                      h('div', { style: style.row },
+                        h('label', { style: style.label }, '命令白名单（可选）'),
+                        h('textarea', { style: style.textarea, value: 'allowedCommands' in drafts ? drafts.allowedCommands : listText(active.allowedCommands),
+                          onChange: (e) => setDraft('allowedCommands', e.target.value) }),
+                        h('p', { style: style.hint }, '留空表示不限制；填写后仍受黑名单与只读约束。'),
+                      ),
+                      h('button', { type: 'button', style: style.primary, disabled: saving,
+                        onClick: () => void saveSecurity() }, saving ? '保存中…' : '保存安全策略'),
+                    ),
+              )
+            : null,
+      )
+    }
+
+    /**
+     * 键值浏览：左侧键树（来自 SCAN），右侧按类型展示值、TTL 与编辑入口。
+     *
+     * 安全约定：写操作默认全部禁用。只有「允许编辑/删除」开关打开，且当前连接
+     * 本身不是只读时，编辑/删除按钮才可用；删除还要再点一次确认。服务端同样
+     * 要求 allowWrite=true 并重复执行安全网关判定，前端禁用只是防手误。
+     */
+    function KeyBrowser(props) {
+      const connectionId = props.connectionId ?? ''
+      const conn = props.connection
+      const notify = props.notify ?? (() => {})
+      const makeWritable = props.makeWritable
+      const [pattern, setPattern] = react.useState('*')
+      const [keys, setKeys] = react.useState([])
+      const [tree, setTree] = react.useState([])
+      const [meta, setMeta] = react.useState({})
+      const [keysLoading, setKeysLoading] = react.useState(false)
+      // SCAN 游标是不透明字符串，不能当数字偏移。保留访问栈以支持「上一页」。
+      const [pageCursor, setPageCursor] = react.useState('0')
+      const [cursorStack, setCursorStack] = react.useState([])
+      const [hasMore, setHasMore] = react.useState(false)
+      const [selected, setSelected] = react.useState('')
+      const [detail, setDetail] = react.useState(undefined)
+      const [detailLoading, setDetailLoading] = react.useState(false)
+      const [viewMode, setViewMode] = react.useState('raw')
+      const [writeEnabled, setWriteEnabled] = react.useState(false)
+      // 打开写开关必须二次确认：勾选只弹出确认条，确认后才真正 setWriteEnabled。
+      // 关闭是更安全方向，直接生效，不再追问。
+      const [confirmWriteEnable, setConfirmWriteEnable] = react.useState(false)
+      const [editMode, setEditMode] = react.useState(false)
+      const [expanded, setExpanded] = react.useState({})
+      const [draft, setDraft] = react.useState({})
+      const [newField, setNewField] = react.useState('')
+      const [newValue, setNewValue] = react.useState('')
+      const [newScore, setNewScore] = react.useState('')
+      const [ttlDraft, setTtlDraft] = react.useState('-1')
+      const [confirmDelete, setConfirmDelete] = react.useState(false)
+      const [writing, setWriting] = react.useState(false)
+      // 键树 / 详情之间的分隔条：0 表示保持 38% 自适应，拖动后才锁定像素宽度。
+      const [treeWidth, setTreeWidth] = react.useState(0)
+      const splitRef = react.useRef(null)
+      const dragCleanupRef = react.useRef(null)
+
+      react.useEffect(() => () => {
+        if (dragCleanupRef.current) dragCleanupRef.current()
+      }, [])
+
+      const startResize = (event) => {
+        event.preventDefault()
+        const container = splitRef.current
+        if (!container) return
+        const rect = container.getBoundingClientRect()
+        const currentWidth = container.firstElementChild?.getBoundingClientRect().width ?? 0
+        const startX = event.clientX
+        const startWidth = currentWidth > 0 ? currentWidth : Math.round(rect.width * 0.38)
+        const onMove = (moveEvent) => {
+          const min = 180
+          const max = Math.max(min, rect.width - 300)
+          setTreeWidth(Math.min(max, Math.max(min, startWidth + moveEvent.clientX - startX)))
+        }
+        const onUp = () => {
+          window.removeEventListener('pointermove', onMove)
+          window.removeEventListener('pointerup', onUp)
+          document.body.style.cursor = ''
+          document.body.style.userSelect = ''
+          dragCleanupRef.current = null
+        }
+        dragCleanupRef.current = onUp
+        document.body.style.cursor = 'col-resize'
+        document.body.style.userSelect = 'none'
+        window.addEventListener('pointermove', onMove)
+        window.addEventListener('pointerup', onUp)
+      }
+
+      const canWrite = writeEnabled === true && conn?.readOnly === false
+      // 未开启写权限时按钮隐藏，这里给出开启路径，避免用户找不到入口。
+      const writeBlockReason = !writeEnabled
+        ? '当前为只读浏览：打开上方「允许编辑/删除」开关并确认后，可显示编辑/删除（连接将切为可写）。'
+        : conn?.readOnly !== false
+          ? '连接为只读模式：请到「连接管理」→ 编辑该连接 → 取消勾选「只读模式」并保存。'
+          : ''
+
+      const loadKeys = react.useCallback(async (nextPattern, nextCursor = '0') => {
+        if (!connectionId) return
+        setKeysLoading(true)
+        const response = await callBridge('/key-browser/keys', {
+          connectionId, pattern: nextPattern || '*', limit: 200, cursor: nextCursor,
+        })
+        setKeysLoading(false)
+        if (!response.ok) { notify('error', response.message ?? '读取键列表失败'); return }
+        setKeys(response.value?.keys ?? [])
+        setTree(response.value?.tree ?? [])
+        setMeta(response.value ?? {})
+        setPageCursor(nextCursor)
+        setHasMore(response.value?.hasMore === true)
+      }, [connectionId, notify])
+
+      /** 换模式或刷新：回到第一页并清空历史游标。 */
+      const reloadKeys = react.useCallback((nextPattern) => {
+        setCursorStack([])
+        void loadKeys(nextPattern, '0')
+      }, [loadKeys])
+
+      const goNextPage = () => {
+        if (!hasMore || keysLoading) return
+        const next = meta.nextCursor
+        if (!next || next === pageCursor) return
+        setCursorStack((prev) => [...prev, pageCursor])
+        void loadKeys(pattern, next)
+      }
+
+      const goPrevPage = () => {
+        if (cursorStack.length === 0 || keysLoading) return
+        const prev = cursorStack[cursorStack.length - 1]
+        setCursorStack((stack) => stack.slice(0, -1))
+        void loadKeys(pattern, prev)
+      }
+
+      const loadDetail = react.useCallback(async (key) => {
+        if (!connectionId || !key) return
+        setDetailLoading(true)
+        const response = await callBridge('/key-browser/detail', { connectionId, key })
+        setDetailLoading(false)
+        if (!response.ok) { notify('error', response.message ?? '读取键值失败'); return }
+        setDetail(response.value)
+      }, [connectionId, notify])
+
+      react.useEffect(() => {
+        setPattern('*')
+        setSelected('')
+        setDetail(undefined)
+        setWriteEnabled(false)
+        setConfirmWriteEnable(false)
+        setCursorStack([])
+        void loadKeys('*', '0')
+      }, [connectionId, loadKeys])
+
+      react.useEffect(() => {
+        if (!selected) { setDetail(undefined); return }
+        void loadDetail(selected)
+      }, [selected, loadDetail])
+
+      react.useEffect(() => {
+        if (!detail) return
+        setEditMode(false)
+        setDraft({})
+        setTtlDraft(String(detail.ttlMs ?? -1))
+        setNewField('')
+        setNewValue('')
+        setNewScore('')
+        setConfirmDelete(false)
+      }, [detail])
+
+      react.useEffect(() => {
+        if (!writeEnabled) {
+          setEditMode(false)
+          setConfirmDelete(false)
+          setConfirmWriteEnable(false)
+        }
+      }, [writeEnabled])
+
+      const performWrite = async (op, payload, successText) => {
+        if (!canWrite) { notify('error', '请先打开「允许编辑/删除」开关，并把连接设为可写'); return false }
+        setWriting(true)
+        const response = await callBridge('/key-browser/write', {
+          connectionId, allowWrite: true, op, payload,
+        })
+        setWriting(false)
+        if (!response.ok) { notify('error', response.message ?? '操作失败'); return false }
+        notify('success', successText ?? response.value?.label ?? '已保存')
+        await loadKeys(pattern, '0')
+        setCursorStack([])
+        if (op === 'delete') { setSelected(''); setDetail(undefined) }
+        else await loadDetail(payload.key)
+        return true
+      }
+
+      const draftOf = (key, fallback) => (key in draft ? draft[key] : fallback)
+      const setDraftOf = (key, value) => setDraft((prev) => ({ ...prev, [key]: value }))
+
+      const renderNode = (node, depth) => {
+        if (node.type === 'folder') {
+          const open = expanded[node.path] !== false
+          return h('div', { key: `folder-${node.path}` },
+            h('button', {
+              type: 'button',
+              'aria-expanded': open,
+              style: {
+                display: 'flex', alignItems: 'center', gap: 5, width: '100%', minHeight: 24,
+                padding: '2px 4px', paddingLeft: 4 + depth * 12, border: 'none',
+                background: 'transparent', color: theme.text, fontSize: 12,
+                cursor: 'pointer', textAlign: 'left',
+              },
+              onClick: () => setExpanded((prev) => ({ ...prev, [node.path]: !open })),
+            },
+              h(TreeChevron, { open, expandable: true }),
+              h('span', { style: { fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis' } }, node.label),
+            ),
+            open ? (node.children ?? []).map((child) => renderNode(child, depth + 1)) : null,
+          )
+        }
+        const active = selected === node.key
+        return h('button', {
+          type: 'button',
+          key: `key-${node.key}`,
+          title: node.key,
+          style: {
+            display: 'flex', alignItems: 'center', gap: 5, width: '100%', minHeight: 24,
+            padding: '3px 6px', paddingLeft: 4 + depth * 12, border: 'none', borderRadius: 4,
+            background: active ? theme.hover : 'transparent',
+            color: active ? theme.primary : theme.text,
+            fontSize: 12, fontFamily: 'monospace', cursor: 'pointer', textAlign: 'left',
+          },
+          onClick: () => { setSelected(node.key); setConfirmDelete(false) },
+        },
+          h(TreeChevron, { expandable: false }),
+          h('span', { style: { flex: 1, minWidth: 0, wordBreak: 'break-all' } }, node.label),
+          node.redisType && node.redisType !== 'none'
+            ? h('span', {
+                style: {
+                  flexShrink: 0, fontSize: 10, padding: '1px 5px', lineHeight: 1.4,
+                  border: `1px solid ${theme.border}`, borderRadius: 10, opacity: 0.75,
+                  fontFamily: 'inherit',
+                },
+                title: `类型：${node.redisType}`,
+              }, node.redisType)
+            : null,
+        )
+      }
+
+      const valueText = detail
+        ? formatValue(detail.type === 'string' ? detail.value : (detail.entries ?? detail.value), viewMode)
+        : ''
+
+      const modeButton = (mode, label) => h('button', {
+        type: 'button', key: mode,
+        style: { ...style.button, fontWeight: viewMode === mode ? 700 : 400,
+          border: viewMode === mode ? `1px solid ${theme.primary}` : style.button.border },
+        onClick: () => setViewMode(mode),
+      }, label)
+
+      const entryInput = (key, fallback, placeholder) => h('input', {
+        style: style.input,
+        placeholder,
+        value: draftOf(key, fallback),
+        onChange: (e) => setDraftOf(key, e.target.value),
+      })
+
+      const smallButton = (label, onClick, disabled = false, danger = false, title) => h('button', {
+        type: 'button',
+        title: title || undefined,
+        style: { ...(danger ? style.danger : style.button), minHeight: 26, padding: '3px 9px' },
+        disabled: disabled || writing,
+        onClick,
+      }, label)
+
+      const renderEditor = () => {
+        if (!detail || detail.type === 'none') return null
+        const key = detail.key
+        const entries = detail.entries ?? []
+        const base = h('div', { style: { ...style.card, cursor: 'default', marginTop: 10 } },
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' } },
+            h('div', { style: { flex: '1 1 160px' } },
+              h('label', { style: style.label }, '过期时间（ms，-1 永不过期）'),
+              h('input', { style: style.input, value: ttlDraft, onChange: (e) => setTtlDraft(e.target.value) }),
+            ),
+            smallButton('应用过期时间', () => void performWrite('expire', { key, ttlMs: Number(ttlDraft) }, '过期时间已更新')),
+          ),
+        )
+
+        if (detail.type === 'string') {
+          return h('div', null, base,
+            h('label', { style: style.label }, '字符串值'),
+            h('textarea', {
+              style: { ...style.textarea, minHeight: 180 },
+              placeholder: '字符串值',
+              value: draftOf('value', detail.value ?? ''),
+              onChange: (e) => setDraftOf('value', e.target.value),
+            }),
+            h('div', { style: { display: 'flex', gap: 8, marginTop: 8 } },
+              smallButton('保存字符串', () => void performWrite('setString', {
+                key, value: draftOf('value', detail.value ?? ''), ttlMs: Number(ttlDraft),
+              }, '字符串已保存')),
+              smallButton('取消编辑', () => setEditMode(false)),
+            ),
+          )
+        }
+
+        if (detail.type === 'hash') {
+          return h('div', null, base,
+            h('label', { style: style.label }, '哈希字段（显示上限内可编辑）'),
+            entries.map((entry, i) => h('div', {
+              key: `h-${entry[0]}-${i}`,
+              style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 },
+            },
+              h('span', { style: { flex: '0 0 34%', fontSize: 12, fontFamily: 'monospace', wordBreak: 'break-all' } }, entry[0]),
+              h('div', { style: { flex: 1 } }, entryInput(i, entry[1], '字段值')),
+              smallButton('保存', () => void performWrite('hashSet', {
+                key, fields: [[entry[0], draftOf(i, entry[1])]],
+              })),
+              smallButton('删除', () => void performWrite('hashDelete', { key, fields: [entry[0]] }), false, true),
+            )),
+            h('div', { style: { display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap' } },
+              h('div', { style: { flex: '1 1 30%' } }, entryInput('newField', newField, '新字段名')),
+              h('div', { style: { flex: '1 1 40%' } }, entryInput('newValue', newValue, '新字段值')),
+              smallButton('添加字段', async () => {
+                if (!newField) { notify('error', '请填写字段名'); return }
+                const ok = await performWrite('hashSet', { key, fields: [[newField, newValue]] })
+                if (ok) { setNewField(''); setNewValue('') }
+              }),
+              smallButton('取消编辑', () => setEditMode(false)),
+            ),
+          )
+        }
+
+        if (detail.type === 'list') {
+          return h('div', null, base,
+            h('label', { style: style.label }, '列表元素'),
+            entries.map((item, i) => h('div', {
+              key: `l-${i}`,
+              style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 },
+            },
+              h('span', { style: { width: 28, fontSize: 12, opacity: 0.7 } }, String(i)),
+              h('div', { style: { flex: 1 } }, entryInput(i, item, '元素值')),
+              smallButton('保存', () => void performWrite('listSet', { key, index: i, value: draftOf(i, item) })),
+              smallButton('删除', () => void performWrite('listRemove', { key, value: item }), false, true),
+            )),
+            h('div', { style: { display: 'flex', gap: 6, marginTop: 10 } },
+              h('div', { style: { flex: 1 } }, entryInput('newValue', newValue, '新元素值')),
+              smallButton('追加', async () => {
+                const ok = await performWrite('listPush', { key, value: newValue })
+                if (ok) setNewValue('')
+              }),
+              smallButton('取消编辑', () => setEditMode(false)),
+            ),
+          )
+        }
+
+        if (detail.type === 'set') {
+          return h('div', null, base,
+            h('label', { style: style.label }, '集合成员'),
+            entries.map((item, i) => h('div', {
+              key: `s-${item}-${i}`,
+              style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 },
+            },
+              h('span', { style: { flex: 1, fontSize: 12, fontFamily: 'monospace', wordBreak: 'break-all' } }, item),
+              smallButton('删除', () => void performWrite('setRemove', { key, members: [item] }), false, true),
+            )),
+            h('div', { style: { display: 'flex', gap: 6, marginTop: 10 } },
+              h('div', { style: { flex: 1 } }, entryInput('newValue', newValue, '新成员')),
+              smallButton('添加', async () => {
+                if (!newValue) { notify('error', '请填写成员'); return }
+                const ok = await performWrite('setAdd', { key, members: [newValue] })
+                if (ok) setNewValue('')
+              }),
+              smallButton('取消编辑', () => setEditMode(false)),
+            ),
+          )
+        }
+
+        if (detail.type === 'zset') {
+          return h('div', null, base,
+            h('label', { style: style.label }, '有序集合成员（修改分数后保存）'),
+            entries.map((entry, i) => h('div', {
+              key: `z-${entry[0]}-${i}`,
+              style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 },
+            },
+              h('span', { style: { flex: 1, fontSize: 12, fontFamily: 'monospace', wordBreak: 'break-all' } }, entry[0]),
+              h('div', { style: { width: 90 } }, entryInput(`score-${i}`, entry[1], '分数')),
+              smallButton('保存', () => void performWrite('zsetAdd', {
+                key, items: [[Number(draftOf(`score-${i}`, entry[1])), entry[0]]],
+              })),
+              smallButton('删除', () => void performWrite('zsetRemove', { key, members: [entry[0]] }), false, true),
+            )),
+            h('div', { style: { display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap' } },
+              h('div', { style: { width: 90 } }, entryInput('newScore', newScore, '分数')),
+              h('div', { style: { flex: 1 } }, entryInput('newValue', newValue, '新成员')),
+              smallButton('添加', async () => {
+                if (!newValue || newScore === '') { notify('error', '请填写分数与成员'); return }
+                const ok = await performWrite('zsetAdd', { key, items: [[Number(newScore), newValue]] })
+                if (ok) { setNewScore(''); setNewValue('') }
+              }),
+              smallButton('取消编辑', () => setEditMode(false)),
+            ),
+          )
+        }
+
+        return h('div', null, base,
+          h('p', { style: style.hint }, 'stream 类型暂只支持查看与整键删除，字段编辑请使用命令工作台。'),
+          smallButton('取消编辑', () => setEditMode(false)),
+        )
+      }
+
+      const detailPanel = () => {
+        if (!selected) {
+          return h('div', { style: { ...style.card, cursor: 'default', minHeight: 200 } },
+            '从左侧选择一个键，这里会显示类型、TTL 和值。')
+        }
+        if (detailLoading && !detail) return h('div', { style: style.card }, '正在读取键值…')
+        if (!detail || detail.type === 'none') {
+          return h('div', { style: style.card }, '键已不存在或已被删除，请刷新列表。')
+        }
+        const entries = detail.entries ?? []
+        return h('div', null,
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 } },
+            h('strong', { style: { fontSize: 12, fontFamily: 'monospace', wordBreak: 'break-all' } }, selected),
+            h('span', { style: { fontSize: 11, padding: '1px 6px', border: `1px solid ${theme.border}`, borderRadius: 10 } }, detail.type),
+            h('span', { style: { fontSize: 12, opacity: 0.7 } }, `TTL ${detail.ttlText}`),
+            h('span', { style: { marginLeft: 'auto', display: 'flex', gap: 6 } },
+              smallButton('刷新', () => void loadDetail(selected)),
+              // 未开启写权限时按钮不渲染（隐藏），只留提示文字，避免误以为按钮坏了。
+              canWrite ? h(react.Fragment, null,
+                smallButton('编辑', () => setEditMode(true), writing || editMode, false, writeBlockReason),
+                smallButton(confirmDelete ? '确认删除' : '删除', async () => {
+                  if (!confirmDelete) { setConfirmDelete(true); return }
+                  await performWrite('delete', { key: selected }, '键已删除')
+                }, writing, false, writeBlockReason),
+              ) : null,
+            ),
+          ),
+          !canWrite ? h('div', {
+            style: { fontSize: 11, color: 'var(--dsw-alias-state-warning-primary, #d99b00)', marginBottom: 8 },
+          }, writeBlockReason) : null,
+          confirmDelete
+            ? h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #d93025)', marginBottom: 8 } },
+                '再次点击「确认删除」将永久删除该键，无法撤销。',
+                h('button', { type: 'button', style: { ...style.button, marginLeft: 8, minHeight: 24 },
+                  onClick: () => setConfirmDelete(false) }, '取消'),
+              )
+            : null,
+          detail.truncated
+            ? h('p', { style: { ...style.hint, color: 'var(--dsw-alias-state-warning-primary, #d99b00)' } },
+                `内容较多，仅显示前 ${entries.length || 1} 项 / ${MAX_STRING_BYTES} 字节。`)
+            : null,
+          detail.unsupported
+            ? h('p', { style: style.hint }, '该类型暂不支持内容展示，可使用命令工作台查看。')
+            : h('div', null,
+                h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', margin: '8px 0' } },
+                  ['raw', 'json', 'table', 'hex'].map((mode) =>
+                    modeButton(mode, { raw: '原始', json: 'JSON', table: '表格', hex: '十六进制' }[mode])),
+                  h('span', { style: { marginLeft: 'auto', fontSize: 12, opacity: 0.65 } },
+                    `共 ${detail.total ?? entries.length} ${detail.unit ?? '项'}`),
+                ),
+                editMode ? renderEditor()
+                  : h('pre', { style: { ...style.output, minHeight: 260 } }, valueText),
+              ),
+        )
+      }
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+        // 键值浏览也放一个目录化连接选择器：不再只能靠「连接管理」切连接，
+        // 下拉里的层级与连接管理完全一致（同一份 folders/connections 状态）。
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+          h('label', { style: { ...style.label, marginBottom: 0, flexShrink: 0 } }, '连接'),
+          h(ConnectionPicker, {
+            connections: props.connections ?? [],
+            folders: props.folders ?? [],
+            value: connectionId,
+            disabled: (props.connections ?? []).length === 0,
+            onChange: (id) => { if (typeof props.onSelectConnection === 'function') props.onSelectConnection(id) },
+          }),
+          h('span', { style: { fontSize: 12, opacity: 0.65, flexShrink: 0 } },
+            conn ? `${conn.host}:${conn.port} DB${conn.db}` : '未选择连接'),
+        ),
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+          h('input', {
+            style: { ...style.mono, flex: '1 1 180px', width: 'auto' },
+            placeholder: '键名匹配模式，如 artifact:*',
+            value: pattern,
+            onChange: (e) => setPattern(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') reloadKeys(pattern) },
+          }),
+          smallButton('刷新键列表', () => reloadKeys(pattern), keysLoading),
+          h('span', { style: { fontSize: 12, opacity: 0.7 } },
+            `第 ${cursorStack.length + 1} 页 · ${keys.length} 个键${hasMore ? ' · 还有更多' : ''}`),
+          smallButton('上一页', goPrevPage, keysLoading || cursorStack.length === 0),
+          smallButton('下一页', goNextPage, keysLoading || !hasMore),
+        ),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' } },
+            h('input', { type: 'checkbox', checked: writeEnabled,
+              onChange: (e) => {
+                // 勾选只进入确认态，不立即放开写权限，避免误点直接解锁编辑/删除。
+                if (e.target.checked) setConfirmWriteEnable(true)
+                else { setWriteEnabled(false); setConfirmWriteEnable(false) }
+              } }),
+            '允许编辑/删除（默认关闭）',
+          ),
+          h('span', { style: { fontSize: 12, opacity: 0.7 } },
+            conn?.readOnly === false ? '连接可写' : '连接只读：确认开启时会自动切为可写'),
+        ),
+        confirmWriteEnable ? h('div', {
+          style: {
+            display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+            padding: '8px 10px', border: `1px solid ${theme.borderStrong}`,
+            borderRadius: theme.radius, background: theme.panel,
+          },
+        },
+          h('span', { style: { fontSize: 12, color: theme.text } },
+            '确认开启编辑/删除？开启后将允许修改 Redis 数据。',
+            conn?.readOnly !== false ? '连接当前只读，将一并切换为可写。' : ''),
+          smallButton('取消', () => setConfirmWriteEnable(false)),
+          // 确认时若连接仍只读，联动切为可写并持久化：一步到位，省去再跑连接管理。
+          smallButton('确认开启', async () => {
+            if (conn?.readOnly !== false && makeWritable) {
+              const ok = await makeWritable(connectionId)
+              if (!ok) { notify('error', '切换连接为可写失败，请到「连接管理」手动修改'); return }
+            }
+            setConfirmWriteEnable(false)
+            setWriteEnabled(true)
+          }, false, true),
+        ) : null,
+        h('div', {
+          ref: splitRef,
+          style: {
+            display: 'grid',
+            gridTemplateColumns: treeWidth > 0
+              ? `${treeWidth}px 6px minmax(0, 1fr)`
+              : 'minmax(180px, 38%) 6px minmax(0, 1fr)',
+            gap: 8, alignItems: 'start',
+          },
+        },
+          h('div', {
+            style: {
+              maxHeight: 480, overflow: 'auto', padding: 6,
+              border: `1px solid ${theme.border}`, borderRadius: theme.radius,
+            },
+          },
+            keysLoading ? h('p', { style: style.hint }, '正在扫描键…')
+              : tree.length === 0
+                ? h('p', { style: style.hint }, '没有匹配的键，可调整模式后刷新。')
+                : tree.map((node) => renderNode(node, 0)),
+          ),
+          h('div', {
+            role: 'separator',
+            'aria-orientation': 'vertical',
+            'aria-label': '拖动调整键树宽度，双击重置',
+            title: '拖动调整键树宽度，双击重置',
+            tabIndex: 0,
+            onPointerDown: startResize,
+            onDoubleClick: () => setTreeWidth(0),
+            style: {
+              alignSelf: 'stretch', width: 6, cursor: 'col-resize',
+              display: 'flex', alignItems: 'stretch', justifyContent: 'center',
+              touchAction: 'none',
+            },
+          }, h('span', { style: { width: 1, height: '100%', background: theme.border } })),
+          h('div', { style: { minWidth: 0 } }, detailPanel()),
+        ),
+      )
+    }
+
+    /** 侧边栏入口按钮：点击切换右侧工作台抽屉。 */
+    function SidebarEntry(props) {
+      const [open, setOpen] = react.useState(workbenchOpen.get())
+      react.useEffect(() => workbenchOpen.subscribe(setOpen), [])
+      const wide = props?.wide !== false
+      const label = 'Redis 客户端'
+      return h(
+        'button',
+        {
+          type: 'button',
+          title: label,
+          'aria-label': label,
+          style: {
+            display: 'flex', alignItems: 'center', gap: 8,
+            width: '100%', minHeight: 34, padding: wide ? '6px 10px' : '6px 0',
+            justifyContent: wide ? 'flex-start' : 'center',
+            borderRadius: theme.radius, border: open ? `1px solid ${theme.primary}` : '1px solid transparent',
+            background: open ? theme.hover : 'transparent',
+            color: theme.text, fontSize: 13, cursor: 'pointer',
+          },
+          onClick: () => workbenchOpen.toggle(),
+        },
+        h('span', { style: { fontSize: 16, lineHeight: 1 } }, '◈'),
+        wide ? h('span', null, label) : null,
+      )
+    }
+
+    /**
+     * 右侧工作台：贴在宿主 frame 的右栏轨道上，与对话区无缝衔接。
+     *
+     * 打开时向宿主申请一条正常（非全屏）轨道，frame 会重算三列栅格——中心列
+     * 自动让位、右栏边缘出现可拖拽的宽度手柄；拖动左侧栏改变宽度时轨道随之
+     * 重算，面板始终贴合轨道边缘，无需自行监听任何布局事件。
+     */
+    function WorkbenchOverlay() {
+      const [open, setOpen] = react.useState(workbenchOpen.get())
+      const [fullscreen, setFullscreen] = react.useState(false)
+      const [box, setBox] = react.useState(undefined)
+      const rootRef = react.useRef(null)
+      react.useEffect(() => workbenchOpen.subscribe(setOpen), [])
+
+      // 申请/归还宿主右栏轨道。宿主据此让出中心列空间并放置宽度手柄。
+      // 全屏时第二个参数置 true：宿主覆盖整帧并隐藏外侧宽度手柄。
+      react.useEffect(() => {
+        if (!open) return
+        const layout = hostLayout
+        if (!layout) return
+        layout.openRightbar(true, fullscreen)
+        return () => { layout.closeRightbar() }
+      }, [open, fullscreen])
+
+      // 量取宿主右栏列的实际渲染盒，把面板贴到该列上。
+      //
+      // 宿主 frame 是三列栅格（sidebar | center | rightbar），拖动左侧栏手柄
+      // 会让栅格重算、中心列收缩；右栏列的矩形随之变化，ResizeObserver 观测
+      // 它即可让面板始终与轨道边缘对齐，无需自行监听任何布局事件。
+      react.useEffect(() => {
+        if (!open || fullscreen) { setBox(undefined); return }
+        let lastRepair = 0
+        const measure = () => {
+          const column = document.querySelector('[data-rightbar-col]')
+          if (!column) return
+          const cr = column.getBoundingClientRect()
+          // 轨道被宿主收回时（会话右栏关闭）重新申请，避免面板消失。
+          if (cr.width <= 0) {
+            const now = Date.now()
+            if (now - lastRepair > 1000) {
+              lastRepair = now
+              hostLayout?.openRightbar(true, fullscreen)
+            }
+            return
+          }
+          // 以视口坐标定位：面板用 fixed，跟随视口而非某个中间容器。
+          const next = {
+            left: Math.round(cr.left),
+            top: Math.round(cr.top),
+            width: Math.round(cr.width),
+            height: Math.round(cr.height),
+          }
+          setBox((prev) => {
+            if (!prev) return next
+            if (prev.left === next.left && prev.top === next.top
+              && prev.width === next.width && prev.height === next.height) return prev
+            return next
+          })
+        }
+        measure()
+        const observer = new ResizeObserver(measure)
+        const column = document.querySelector('[data-rightbar-col]')
+        if (column) observer.observe(column)
+        const frame = column ? column.parentElement : null
+        if (frame) observer.observe(frame)
+        window.addEventListener('resize', measure)
+        return () => {
+          observer.disconnect()
+          window.removeEventListener('resize', measure)
+        }
+      }, [open, fullscreen])
+
+      if (!open) return null
+      // 全屏时铺满整个视口；否则对齐宿主右栏轨道。尚未量到轨道时先按右缘
+      // 贴边显示，避免出现"点了没反应"的空白期。
+      const geo = fullscreen
+        ? { position: 'fixed', left: 0, top: 0, width: '100vw', height: '100vh' }
+        : box
+          ? { position: 'fixed', left: box.left, top: box.top, width: box.width, height: box.height }
+          : { position: 'fixed', top: 0, right: 0, bottom: 0, width: 'min(720px, 45vw)' }
+      return h(
+        'div',
+        {
+          ref: rootRef,
+          style: {
+            ...geo,
+            display: 'flex', flexDirection: 'column',
+            background: theme.panel,
+            borderLeft: `1px solid ${theme.border}`,
+          },
+        },
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0,
+              padding: '12px 16px', minHeight: 48,
+              borderBottom: `1px solid ${theme.border}`,
+            },
+          },
+          h('span', { style: { fontSize: 17, lineHeight: 1 } }, '◈'),
+          h('strong', { style: { fontSize: 14, color: theme.text } }, 'Redis 客户端'),
+          h('button', {
+            type: 'button',
+            'aria-label': fullscreen ? '退出全屏' : '全屏',
+            title: fullscreen ? '退出全屏' : '全屏',
+            style: {
+              marginLeft: 'auto', width: 28, height: 28, borderRadius: theme.radius,
+              border: `1px solid ${theme.border}`,
+              background: 'transparent', color: theme.textSecondary, fontSize: 13, cursor: 'pointer',
+            },
+            onClick: () => setFullscreen((prev) => !prev),
+          }, fullscreen ? '⤡' : '⤢'),
+          h('button', {
+            type: 'button', 'aria-label': '关闭', title: '关闭',
+            style: {
+              width: 28, height: 28, borderRadius: theme.radius,
+              border: `1px solid ${theme.border}`,
+              background: 'transparent', color: theme.textSecondary, fontSize: 16, cursor: 'pointer',
+            },
+            onClick: () => workbenchOpen.set(false),
+          }, '×'),
+        ),
+        h('div', { style: { flex: 1, overflow: 'auto', minHeight: 0 } }, h(MdbSection)),
+      )
+    }
+
+    function apply(ctx) {
+      // 宿主的 layout 服务：申请右栏轨道、让中心列让位（由 dsh-client-ui-layout 提供）。
+      hostLayout = ctx.layout
+      // 常驻入口：侧边栏底部（设置按钮旁），点击打开右侧工作台抽屉。
+      ctx.slots.inject('sidebar.footer.action', () =>
+        ctx.slots.register(
+          { name: 'sidebar.footer.action', id: '@sduwall/dsh-wall-mdb-manager', order: 90, label: () => 'Redis 客户端' },
+          SidebarEntry,
+        ),
+      )
+      // 工作台：frame 级浮层，自身尺寸对齐宿主右栏轨道。
+      ctx.slots.inject('shell.overlay', () =>
+        ctx.slots.register(
+          { name: 'shell.overlay', id: '@sduwall/dsh-wall-mdb-manager.workbench', order: 100 },
+          WorkbenchOverlay,
+        ),
+      )
+    }
+
+    exports.inject = ['slots', 'layout']
+    exports.apply = apply
+    exports.MdbSection = MdbSection
+    exports.KeyBrowser = KeyBrowser
+    exports.TreeChevron = TreeChevron
+    exports.SidebarEntry = SidebarEntry
+    exports.WorkbenchOverlay = WorkbenchOverlay
+    exports.BRIDGE_PREFIX = BRIDGE_PREFIX
+    exports.DEFAULT_BLOCKED = DEFAULT_BLOCKED
+    // 目录纯逻辑导出，便于单测直接验证任意层级树的行为。
+    exports.folderPathOf = folderPathOf
+    exports.normalizeFolderPath = normalizeFolderPath
+    exports.folderParent = folderParent
+    exports.folderAncestors = folderAncestors
+    exports.expandFolderPaths = expandFolderPaths
+    exports.buildFolderTree = buildFolderTree
+    exports.findFolderNode = findFolderNode
+    exports.connectionLabel = connectionLabel
+    exports.formatValue = formatValue
+    exports.checkSyntax = checkSyntax
+    exports.suggestCommands = suggestCommands
+    return module.exports
+  },
+})

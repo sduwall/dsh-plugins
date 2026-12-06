@@ -1,0 +1,203 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  MAX_LIST_ITEMS,
+  buildWriteCommand,
+  clampLimit,
+  describeReadPlan,
+  flattenTree,
+  formatTtl,
+  collectKeyTypes,
+  collectScanPage,
+  groupKeys,
+  normalizePageOptions,
+  normalizePattern,
+} from '../src/key-browser.js'
+import { validateCommandParts } from '../src/commands.js'
+
+test('groupKeys 按分隔符组织键树，文件夹与同名键可共存', () => {
+  const tree = groupKeys([
+    'artifact:harbor:priority_queue',
+    'artifact:harbor:rep',
+    'artifact:other',
+    'plain',
+    'artifact',
+  ])
+  assert.deepEqual(tree.map((node) => node.type), ['folder', 'key', 'key'])
+  const artifact = tree.find((node) => node.label === 'artifact')
+  assert.equal(artifact.path, 'artifact')
+  assert.deepEqual(artifact.children.map((node) => node.label), ['harbor', 'artifact:other'])
+  const harbor = artifact.children.find((node) => node.label === 'harbor')
+  assert.deepEqual(harbor.children.map((node) => node.key), [
+    'artifact:harbor:priority_queue',
+    'artifact:harbor:rep',
+  ])
+  assert.deepEqual(flattenTree(tree), [
+    'artifact:harbor:priority_queue',
+    'artifact:harbor:rep',
+    'artifact:other',
+    'artifact',
+    'plain',
+  ])
+})
+
+test('collectKeyTypes 用一次 pipeline 取类型，失败或过期键跳过', async () => {
+  const asked = []
+  const replies = [[null, 'string'], [null, 'hash'], [null, 'none'], [new Error('ERR'), null]]
+  const client = {
+    pipeline() {
+      const pipe = {
+        type: (key) => { asked.push(key); return pipe },
+        exec: async () => replies,
+      }
+      return pipe
+    },
+  }
+  const types = await collectKeyTypes(client, ['k1', 'k2', 'gone', 'bad'])
+  assert.deepEqual(asked, ['k1', 'k2', 'gone', 'bad'])
+  assert.deepEqual([...types.entries()], [['k1', 'string'], ['k2', 'hash']])
+  assert.equal((await collectKeyTypes(null, ['k1'])).size, 0)
+})
+
+test('groupKeys 把键类型挂到叶子节点供左侧树显示', () => {
+  const tree = groupKeys(['a:string', 'a:hash'], ':', new Map([
+    ['a:string', 'string'], ['a:hash', 'hash'],
+  ]))
+  const children = tree.find((node) => node.label === 'a').children
+  assert.deepEqual(children.map((node) => node.redisType).sort(), ['hash', 'string'])
+  assert.equal(groupKeys(['plain'])[0].redisType, undefined)
+})
+
+test('键名没有分隔符时留在根节点，空键被忽略', () => {
+  const tree = groupKeys(['a', '', 42, 'b'], ':')
+  assert.deepEqual(tree.map((node) => node.label), ['a', 'b'])
+})
+
+test('normalizePattern 与 clampLimit 收敛用户输入', () => {
+  assert.equal(normalizePattern(''), '*')
+  assert.equal(normalizePattern(undefined), '*')
+  assert.equal(normalizePattern(' artifact:* '), 'artifact:*')
+  assert.equal(clampLimit('bad'), 500)
+  assert.equal(clampLimit(-3), 1)
+  assert.equal(clampLimit(99999), 5000)
+  assert.equal(clampLimit('12'), 12)
+})
+
+test('normalizePageOptions 保留 SCAN 游标且收敛分页参数', () => {
+  assert.deepEqual(normalizePageOptions(), { cursor: '0', limit: 200, count: 200 })
+  assert.deepEqual(normalizePageOptions({ cursor: '17', limit: 50, count: 300 }), {
+    cursor: '17', limit: 50, count: 300,
+  })
+  // SCAN 游标可能形如 "00042"，必须是字符串原样透传，不能当数字处理。
+  assert.equal(normalizePageOptions({ cursor: '00042' }).cursor, '00042')
+  assert.equal(normalizePageOptions({ cursor: 42 }).cursor, '0')
+  assert.equal(normalizePageOptions({ cursor: '' }).cursor, '0')
+  assert.equal(normalizePageOptions({ limit: 99999 }).limit, 5000)
+  assert.equal(normalizePageOptions({ count: 99999 }).count, 1000)
+})
+
+test('collectScanPage 整批处理 SCAN 结果，批内不截断、不丢键', async () => {
+  // 模拟一次 SCAN 就返回全部 15 个键、游标归零的极端情况。
+  // 旧实现收满 limit=5 就在批内 break，且误判 hasMore=false，丢失后 10 个键。
+  const all = Array.from({ length: 15 }, (_, i) => `k${i + 1}`)
+  const page = await collectScanPage(
+    async (cursor, count) => (cursor === '0' ? ['0', all] : ['0', []]),
+    { cursor: '0', limit: 5, count: 200 },
+  )
+  assert.equal(page.keys.length, 15, '整批返回时必须保留批内所有键，不能在批内截断')
+  assert.equal(page.hasMore, false)
+  assert.equal(page.nextCursor, '0')
+})
+
+test('collectScanPage 用游标逐页推进，跳过重复键且不丢键', async () => {
+  // 每批返回 4 个键，limit=5：第一批不满，再扫一批，凑够后停止并保留游标。
+  const batches = {
+    '0': ['17', ['a', 'b', 'c', 'd']],
+    '17': ['42', ['d', 'e', 'f', 'g']], // d 重复，应去重
+    '42': ['0', ['h', 'i']],
+  }
+  const calls = []
+  const p1 = await collectScanPage(async (cursor, count) => {
+    calls.push([cursor, count])
+    return batches[cursor] ?? ['0', []]
+  }, { cursor: '0', limit: 5, count: 200 })
+  assert.deepEqual(p1.keys, ['a', 'b', 'c', 'd', 'e', 'f', 'g'])
+  assert.equal(p1.hasMore, true)
+  assert.equal(p1.nextCursor, '42')
+
+  // 从返回的游标继续第二页，能取到剩余键。
+  const p2 = await collectScanPage(async (cursor, count) => batches[cursor] ?? ['0', []],
+    { cursor: p1.nextCursor, limit: 5, count: 200 })
+  assert.deepEqual(p2.keys, ['h', 'i'])
+  assert.equal(p2.hasMore, false)
+  assert.equal(new Set([...p1.keys, ...p2.keys]).size, 9)
+})
+
+test('formatTtl 正确表达 Redis 的 -1/-2 约定', () => {
+  assert.equal(formatTtl(-1), '永不过期')
+  assert.equal(formatTtl(-2), '已过期或不存在')
+  assert.equal(formatTtl(500), '500 毫秒')
+  assert.equal(formatTtl(90_000), '1 分 30 秒')
+  assert.equal(formatTtl(3_600_000), '1 小时 0 分')
+})
+
+test('buildWriteCommand 把值作为独立参数传递，不拼接命令行', () => {
+  assert.deepEqual(buildWriteCommand('delete', { key: 'k' }), {
+    command: 'DEL', args: ['k'], label: '删除键 k',
+  })
+  assert.deepEqual(buildWriteCommand('setString', { key: 'k', value: 'a b\nc', ttlMs: 5000 }), {
+    command: 'SET', args: ['k', 'a b\nc', 'PX', '5000'], label: '修改字符串值',
+  })
+  assert.deepEqual(buildWriteCommand('expire', { key: 'k', ttlMs: -1 }), {
+    command: 'PERSIST', args: ['k'], label: '修改过期时间',
+  })
+  assert.deepEqual(buildWriteCommand('hashSet', { key: 'h', fields: [['f', 'v v']] }), {
+    command: 'HSET', args: ['h', 'f', 'v v'], label: '修改哈希字段',
+  })
+  assert.deepEqual(buildWriteCommand('listSet', { key: 'l', index: 2, value: 'x' }), {
+    command: 'LSET', args: ['l', '2', 'x'], label: '修改列表元素',
+  })
+  assert.deepEqual(buildWriteCommand('zsetAdd', { key: 'z', items: [[1.5, 'm']] }), {
+    command: 'ZADD', args: ['z', '1.5', 'm'], label: '添加或修改有序集合成员',
+  })
+})
+
+test('buildWriteCommand 的参数不含命令名，避免重复下发', () => {
+  const cases = [
+    buildWriteCommand('setString', { key: 'k', value: 'v' }),
+    buildWriteCommand('hashSet', { key: 'k', fields: [['f', 'v']] }),
+    buildWriteCommand('zsetAdd', { key: 'k', items: [[1, 'm']] }),
+    buildWriteCommand('listSet', { key: 'k', index: 0, value: 'v' }),
+    buildWriteCommand('delete', { key: 'k' }),
+  ]
+  for (const item of cases) {
+    assert.notEqual(item.args[0], item.command)
+    assert.equal(validateCommandParts(item.command, item.args).ok, true)
+  }
+})
+
+test('buildWriteCommand 拒绝空键、未知操作与非法参数', () => {
+  assert.throws(() => buildWriteCommand('delete', { key: '' }), /键名不能为空/)
+  assert.throws(() => buildWriteCommand('rename', { key: 'k' }), /不支持的编辑操作/)
+  assert.throws(() => buildWriteCommand('hashSet', { key: 'k', fields: [] }), /字段不能为空/)
+  assert.throws(() => buildWriteCommand('listSet', { key: 'k', index: -1, value: 'v' }), /非负整数/)
+  assert.throws(() => buildWriteCommand('zsetAdd', { key: 'k', items: [['x', 'm']] }), /分数必须是数字/)
+  assert.throws(() => buildWriteCommand('expire', { key: 'k', ttlMs: 0 }), /过期时间/)
+})
+
+test('describeReadPlan 为各类型给出固定只读命令', () => {
+  assert.deepEqual(describeReadPlan('string', 'k').commands, [['GET', ['k']]])
+  assert.equal(describeReadPlan('hash', 'k').limit, 500)
+  assert.equal(describeReadPlan('list', 'k').commands[1][1][2], String(MAX_LIST_ITEMS - 1))
+  assert.match(describeReadPlan('stream', 'k').commands[1][0], /XRANGE/)
+  assert.deepEqual(describeReadPlan('none', 'k').commands, [])
+})
+
+test('validateCommandParts 不拆分独立参数里的空格与换行', () => {
+  assert.equal(validateCommandParts('SET', ['k', 'a b\nc']).ok, true)
+  assert.equal(validateCommandParts('GET', ['my key']).ok, true)
+  assert.equal(validateCommandParts('CONFIG', ['GET', 'maxmemory']).name, 'CONFIG GET')
+  assert.equal(validateCommandParts('CONFIG', ['GET', 'maxmemory']).ok, true)
+  assert.equal(validateCommandParts('GET', []).ok, false)
+  assert.equal(validateCommandParts('SETT', ['k', 'v']).ok, false)
+})
