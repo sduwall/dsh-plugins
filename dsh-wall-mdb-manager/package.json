@@ -1,6 +1,6 @@
 {
   "name": "@sduwall/dsh-wall-mdb-manager",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "DSH 插件：多连接 Redis 可视化客户端，支持键值浏览、命令工作台、结果格式化与只读/黑名单/白名单安全策略",
   "license": "MIT",
   "author": "sduwall",

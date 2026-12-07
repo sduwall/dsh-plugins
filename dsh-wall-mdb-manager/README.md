@@ -172,7 +172,7 @@ pnpm verify:env:all    # 全量重验
 2. 在 DSH 插件管理中安装该 tgz（或把目录链接进对应 profile 的 `node_modules`；也可从 npm 安装 `@sduwall/dsh-wall-mdb-manager`）。
 3. 重启宿主使服务端路由生效；打开「Redis 客户端」抽屉，在「连接管理」里打开总开关并添加连接。
 
-> 标识约定：npm 包名、cordis id、service 名、配置桥路由前缀与 settings 配置段名统一为 `@sduwall/dsh-wall-mdb-manager`，避免与其他插件重名。settings 段名带 `@`，在 YAML 中会自动加引号。0.1.0 为干净基线，不兼容更早已安装版本留下的 `dsh-wall-mdb-manager` 旧段。
+> 标识约定：npm 包名、cordis id、service 名、配置桥路由前缀与 settings 配置段名统一为 `@sduwall/dsh-wall-mdb-manager`，避免与其他插件重名。settings 段名带 `@`，在 YAML 中会自动加引号。0.1.2 为干净基线，不兼容更早已安装版本留下的 `dsh-wall-mdb-manager` 旧段。
 
 ## 许可
 
