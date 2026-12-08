@@ -35,6 +35,8 @@ window.__ModuleLoader__.load({
 
     const BRIDGE_PREFIX = '/api/@sduwall/dsh-wall-mdb-manager'
     const MAX_STRING_BYTES = 512 * 1024
+    // 键名匹配模式里默认按字面量转义的符号（Redis glob 的 [ ] 字符类 + 常见花括号）。
+    const DEFAULT_ESCAPE_CHARS = '[]{}'
     const DEFAULT_BLOCKED = [
       'FLUSHALL', 'FLUSHDB', 'SHUTDOWN', 'DEBUG', 'SCRIPT FLUSH', 'SCRIPT KILL',
       'CONFIG SET', 'CONFIG REWRITE', 'SLAVEOF', 'REPLICAOF', 'MIGRATE',
@@ -153,6 +155,224 @@ window.__ModuleLoader__.load({
         if (hit) return hit
       }
       return undefined
+    }
+
+    // ── 命令工作台历史（localStorage）────────────────────────────
+    // 历史属于浏览器本地使用痕迹：高频写入、结果可能较大，放 settings
+    // 会回写 cordis.patch.yml 并把 YAML 撑大，故统一走 localStorage。
+    const HISTORY_STORAGE_KEY = 'sduwall:dsh-wall-mdb-manager:command-history:v1'
+    const HISTORY_CONFIG_KEY = 'sduwall:dsh-wall-mdb-manager:command-history-config:v1'
+    const DEFAULT_HISTORY_CONFIG = { limit: 20, truncate: true, resultLimit: 8192 }
+    const HISTORY_LIMIT_RANGE = { min: 1, max: 200 }
+    const RESULT_LIMIT_RANGE = { min: 512, max: 1024 * 1024 }
+    // 命令输入框自动扩展：单行下限、约 8 行上限，超过后内部滚动。
+    const COMMAND_INPUT_MIN_HEIGHT = 34
+    const COMMAND_INPUT_MAX_HEIGHT = 176
+    // 单条命令保留最近若干次执行，防止高频命令无限膨胀。
+    const MAX_RUNS_PER_COMMAND = 20
+
+    function clampInt(value, fallback, min, max) {
+      const parsed = Number(value)
+      if (!Number.isFinite(parsed)) return fallback
+      return Math.min(max, Math.max(min, Math.round(parsed)))
+    }
+
+    function normalizeHistoryConfig(input) {
+      const source = input && typeof input === 'object' ? input : {}
+      return {
+        limit: clampInt(source.limit, DEFAULT_HISTORY_CONFIG.limit, HISTORY_LIMIT_RANGE.min, HISTORY_LIMIT_RANGE.max),
+        resultLimit: clampInt(source.resultLimit, DEFAULT_HISTORY_CONFIG.resultLimit, RESULT_LIMIT_RANGE.min, RESULT_LIMIT_RANGE.max),
+        truncate: source.truncate !== false,
+      }
+    }
+
+    /** 按 UTF-8 字节计数，纯 JS 实现，避免依赖 TextEncoder。 */
+    function utf8ByteLength(text) {
+      let bytes = 0
+      for (const ch of String(text ?? '')) {
+        const code = ch.codePointAt(0)
+        bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4
+      }
+      return bytes
+    }
+
+    /** 按字节上限截断，保证不会把一个多字节字符截成半个。 */
+    function truncateUtf8(text, limit) {
+      let kept = 0
+      let bytes = 0
+      for (const ch of String(text ?? '')) {
+        const code = ch.codePointAt(0)
+        const size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4
+        if (bytes + size > limit) break
+        bytes += size
+        kept += ch.length
+      }
+      return String(text ?? '').slice(0, kept)
+    }
+
+    /**
+     * 收敛单条执行结果。truncate=false 时原样保留；超过上限截断并标注原始字节数，
+     * 标注本身允许略微超出上限，避免为了几个标记字节再截掉有效内容。
+     */
+    function truncateHistoryResult(text, config = DEFAULT_HISTORY_CONFIG) {
+      const settings = normalizeHistoryConfig(config)
+      const value = String(text ?? '')
+      const bytes = utf8ByteLength(value)
+      if (!settings.truncate || bytes <= settings.resultLimit) {
+        return { text: value, bytes, truncated: false }
+      }
+      return {
+        text: `${truncateUtf8(value, settings.resultLimit)}\n…（已截断：原 ${bytes} 字节，上限 ${settings.resultLimit} 字节）`,
+        bytes,
+        truncated: true,
+      }
+    }
+
+    // 命令行数的绝对硬上限：仅在配置被改到极小、用户又不执行任何命令时兜底，
+    // 防止极端情况下 localStorage 无限膨胀。正常流程由 trimHistoryToLimit 管理。
+    const HISTORY_HARD_CAP = 200
+
+    /**
+     * 把一次执行聚合进历史数组：同一命令合并成一行，count 累加，runs 保留每次的
+     * 时间/成功失败/耗时/结果（最新在前），按最近执行时间排序（最近在前、最早在末尾）。
+     * 本函数不按 limit 裁剪——超限状态要保留下来提示用户自行选择删除；裁剪交给
+     * trimHistoryToLimit 在下次执行命令前执行。纯函数、不改入参。
+     */
+    function buildCommandHistory(history, entry, config = DEFAULT_HISTORY_CONFIG) {
+      const settings = normalizeHistoryConfig(config)
+      const command = String(entry?.command ?? '').trim()
+      if (!command) return Array.isArray(history) ? history : []
+      const result = truncateHistoryResult(entry?.result ?? '', settings)
+      const run = {
+        at: entry?.at || new Date().toISOString(),
+        ok: entry?.ok !== false,
+        elapsedMs: Number.isFinite(entry?.elapsedMs) ? entry.elapsedMs : undefined,
+        result: result.text,
+        truncated: result.truncated,
+      }
+      const list = Array.isArray(history) ? history : []
+      const next = list.map((item) => ({
+        ...item,
+        runs: Array.isArray(item?.runs) ? [...item.runs] : [],
+      }))
+      const index = next.findIndex((item) => item?.command === command)
+      if (index >= 0) {
+        next[index].count = (Number(next[index].count) || 0) + 1
+        next[index].runs = [run, ...next[index].runs].slice(0, MAX_RUNS_PER_COMMAND)
+        next[index].lastAt = run.at
+      } else {
+        next.unshift({ command, count: 1, lastAt: run.at, runs: [run] })
+      }
+      // ISO 时间戳可直接按字典序排序，避开 localeCompare 的环境差异。
+      // 相同 lastAt 时保持原有相对顺序（稳定排序），删末尾即删最早加入的。
+      next.sort((a, b) => (String(a.lastAt) < String(b.lastAt) ? 1 : String(a.lastAt) > String(b.lastAt) ? -1 : 0))
+      return next.slice(0, HISTORY_HARD_CAP)
+    }
+
+    /**
+     * 执行下一条命令前的裁剪：历史仍超限时，从列表末尾（最早执行）起删除，
+     * 直到回到 limit 条以内。返回 { history, removed }，removed 是被删的命令名，
+     * 供 UI 提示「已自动删除最早的命令」。纯函数、不改入参。
+     */
+    function trimHistoryToLimit(history, config = DEFAULT_HISTORY_CONFIG) {
+      const settings = normalizeHistoryConfig(config)
+      const list = Array.isArray(history) ? history : []
+      if (list.length <= settings.limit) return { history: list, removed: [] }
+      const keep = Math.max(0, settings.limit)
+      // 列表按最近执行时间降序，末尾是最早执行的；保留前 keep 条，其余删除。
+      const removed = list.slice(keep).map((item) => item?.command ?? '')
+      return { history: list.slice(0, keep), removed }
+    }
+
+    /** 历史时间统一显示 MM-DD HH:mm:ss，不依赖浏览器 locale。 */
+    function formatHistoryTime(iso) {
+      const date = new Date(iso)
+      if (Number.isNaN(date.getTime())) return String(iso ?? '')
+      const pad = (n) => String(n).padStart(2, '0')
+      return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+    }
+
+    /**
+     * 删除历史：{ all: true } 清空；只给 command 删除该命令全部记录；
+     * 给 command + at 删除单次执行（count 同步减一，runs 空了就移除该行）。
+     * 纯函数、不改入参。
+     */
+    function removeHistoryEntry(history, selector = {}) {
+      const list = Array.isArray(history) ? history : []
+      if (selector?.all === true) return []
+      const command = String(selector?.command ?? '')
+      const at = selector?.at
+      const next = []
+      for (const item of list) {
+        if (item?.command !== command) { next.push(item); continue }
+        if (at === undefined || at === null || at === '') continue
+        const runs = (Array.isArray(item.runs) ? item.runs : []).filter((run) => run?.at !== at)
+        if (runs.length === 0) continue
+        next.push({ ...item, runs, count: Math.max(0, (Number(item.count) || 0) - 1) })
+      }
+      return next
+    }
+
+    /** localStorage 读写包装：解析失败/配额超限都降级为默认值，不抛给 UI。 */
+    function readHistoryStorage(storage, key, fallback) {
+      try {
+        const raw = storage?.getItem(key)
+        if (!raw) return fallback
+        return JSON.parse(raw) ?? fallback
+      } catch {
+        return fallback
+      }
+    }
+
+    function writeHistoryStorage(storage, key, value) {
+      try {
+        storage?.setItem(key, JSON.stringify(value))
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    /**
+     * 合并两页键树（用于「加载更多」累加展示）：
+     * folder 按 path 归并 children，key 按完整键名去重，顺序沿用服务端排序。
+     * 纯函数、不改入参，便于单测验证跨页不重复、不丢键。
+     */
+    function mergeKeyTrees(base = [], extra = []) {
+      const nodes = new Map()
+      const root = []
+      const upsert = (list, parent) => {
+        for (const node of list ?? []) {
+          if (node.type === 'key') {
+            if (nodes.has(`k:${node.key}`)) continue
+            const copy = { ...node }
+            nodes.set(`k:${node.key}`, copy)
+            parent.push(copy)
+          } else {
+            const id = `f:${node.path}`
+            let copy = nodes.get(id)
+            if (!copy) {
+              copy = { ...node, children: [] }
+              nodes.set(id, copy)
+              parent.push(copy)
+            }
+            upsert(node.children, copy.children)
+          }
+        }
+      }
+      upsert(base, root)
+      upsert(extra, root)
+      // 各层 folder 按 label 排序、key 按 key 排序，与服务端 groupKeys 一致。
+      const sortLevel = (list) => {
+        list.sort((a, b) => {
+          if (a.type !== b.type) return a.type === 'folder' ? -1 : 1
+          return (a.type === 'folder' ? a.label : a.key).localeCompare(
+            b.type === 'folder' ? b.label : b.key)
+        })
+        for (const node of list) if (node.type === 'folder') sortLevel(node.children)
+      }
+      sortLevel(root)
+      return root
     }
 
     /** 连接在界面上的完整标签：有目录时带上路径。 */
@@ -385,6 +605,50 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 命令输入框自动扩展的高度计算：按内容 scrollHeight 增高，
+     * 下限 min（保留单行时的紧凑外观），上限 max（超过后由 textarea 内部滚动）。
+     * 纯函数，便于单测边界。
+     */
+    function autoGrowHeight(scrollHeight, min = COMMAND_INPUT_MIN_HEIGHT, max = COMMAND_INPUT_MAX_HEIGHT) {
+      if (!Number.isFinite(scrollHeight)) return min
+      return Math.max(min, Math.min(scrollHeight, max))
+    }
+
+    /**
+     * 复制文本到剪贴板：优先 Clipboard API（需安全上下文 + 权限），
+     * 失败则降级到隐藏 textarea + execCommand('copy')（兼容宿主 webview / http 页面）。
+     * navigator/document 可注入以便单测；返回是否成功。
+     */
+    async function copyTextToClipboard(text, env = {}) {
+      const value = String(text ?? '')
+      const nav = env.navigator ?? (typeof navigator !== 'undefined' ? navigator : undefined)
+      const doc = env.document ?? (typeof document !== 'undefined' ? document : undefined)
+      try {
+        if (nav?.clipboard?.writeText) {
+          await nav.clipboard.writeText(value)
+          return true
+        }
+      } catch { /* 权限或非安全上下文失败，落到降级方案 */ }
+      try {
+        if (!doc?.createElement || !doc?.body) return false
+        const area = doc.createElement('textarea')
+        area.value = value
+        area.setAttribute('readonly', '')
+        area.style.position = 'fixed'
+        area.style.top = '-9999px'
+        area.style.left = '-9999px'
+        doc.body.appendChild(area)
+        area.select()
+        if (typeof area.setSelectionRange === 'function') area.setSelectionRange(0, value.length)
+        const ok = doc.execCommand?.('copy') === true
+        doc.body.removeChild(area)
+        return ok
+      } catch {
+        return false
+      }
+    }
+
+    /**
      * 前端语法预检：与服务端 src/commands.js 同源规则（目录由 /commands 下发）。
      * 只做语法层校验，安全判定仍由服务端网关兜底，这里禁用按钮是为了防手误。
      */
@@ -408,6 +672,18 @@ window.__ModuleLoader__.load({
         return { ok: false, reason: `${name} 最多 ${meta.maxArgs} 个参数 · 用法 ${meta.hint}`, name, meta }
       }
       return { ok: true, name, meta }
+    }
+
+    /**
+     * 当前输入的首词是否已精确匹配命令目录中的某条命令。
+     * 用于区分「用户已经敲完一条合法命令」（不该被回车自动补全覆盖）
+     * 与「用户只敲了前缀」（回车应补全候选）。
+     */
+    function isExactCommand(text, catalog) {
+      const trimmed = String(text ?? '').trimStart()
+      if (trimmed === '' || /\s/.test(trimmed)) return false
+      const upper = trimmed.toUpperCase()
+      return catalog.some((c) => c.name === upper)
     }
 
     function suggestCommands(text, catalog) {
@@ -643,6 +919,12 @@ window.__ModuleLoader__.load({
       const [command, setCommand] = react.useState('')
       const [history, setHistory] = react.useState([])
       const [historyIndex, setHistoryIndex] = react.useState(-1)
+      // 命令历史：localStorage 持久化，按命令聚合；配置可由页面调整（不落插件配置）。
+      const [historyConfig, setHistoryConfig] = react.useState(DEFAULT_HISTORY_CONFIG)
+      const [historyDraft, setHistoryDraft] = react.useState(DEFAULT_HISTORY_CONFIG)
+      const [expandedCommand, setExpandedCommand] = react.useState('')
+      const [expandedRun, setExpandedRun] = react.useState(-1)
+      const [confirmClearHistory, setConfirmClearHistory] = react.useState(false)
       const [result, setResult] = react.useState(undefined)
       const [resultMode, setResultMode] = react.useState('raw')
       const [running, setRunning] = react.useState(false)
@@ -652,6 +934,14 @@ window.__ModuleLoader__.load({
       const [suggestIndex, setSuggestIndex] = react.useState(-1)
       const [info, setInfo] = react.useState(undefined)
       const [infoLoading, setInfoLoading] = react.useState(false)
+      // 命令输入框自动扩展：内容变化时先归零再按 scrollHeight 增高，上限由 autoGrowHeight 控制。
+      const commandRef = react.useRef(null)
+      react.useEffect(() => {
+        const el = commandRef.current
+        if (!el) return
+        el.style.height = 'auto'
+        el.style.height = `${autoGrowHeight(el.scrollHeight)}px`
+      }, [command])
 
       const reload = react.useCallback(async () => {
         const [described, connResult, cmdResult] = await Promise.all([
@@ -669,6 +959,7 @@ window.__ModuleLoader__.load({
           enabled: described.value?.value?.enabled === true,
           revision: described.value?.revision,
           writable: described.writable !== false,
+          escapeChars: described.value?.value?.patternEscapeChars ?? DEFAULT_ESCAPE_CHARS,
         })
         if (cmdResult.ok && Array.isArray(cmdResult.value)) setCatalog(cmdResult.value)
         // 相同数据不换引用：后台静默刷新时避免 KeyBrowser 等子组件重复拉取。
@@ -684,6 +975,16 @@ window.__ModuleLoader__.load({
         setInfoLoading(false)
         if (response.ok) setInfo(response.value)
         else setInfo({ error: response.message ?? '读取信息失败' })
+      }, [])
+
+      // 历史与配置从浏览器本地恢复（只影响本浏览器，不写 cordis.patch.yml）。
+      react.useEffect(() => {
+        const storage = window?.localStorage
+        const restored = normalizeHistoryConfig(readHistoryStorage(storage, HISTORY_CONFIG_KEY, DEFAULT_HISTORY_CONFIG))
+        setHistoryConfig(restored)
+        setHistoryDraft(restored)
+        const stored = readHistoryStorage(storage, HISTORY_STORAGE_KEY, [])
+        setHistory((Array.isArray(stored) ? stored : []).slice(0, restored.limit))
       }, [])
 
       react.useEffect(() => { void reload() }, [reload])
@@ -1004,6 +1305,21 @@ window.__ModuleLoader__.load({
         else notify('error', response.message ?? '保存被拒绝')
       }
 
+      /** 保存「按字面量转义的符号串」：留空表示不转义任何符号。 */
+      const saveEscapeChars = async (next) => {
+        const response = await callBridge('/mutate', {
+          ops: [{ op: 'set', path: ['patternEscapeChars'], value: next }],
+          expectedRevision: state.revision,
+        })
+        if (response.ok) {
+          await reload()
+          notify('success', '转义符号已保存')
+          return true
+        }
+        notify('error', response.message ?? '保存被拒绝')
+        return false
+      }
+
       const probe = async (id) => {
         setProbingId(id)
         setNotice(undefined)
@@ -1028,6 +1344,53 @@ window.__ModuleLoader__.load({
         return catalog.find((c) => c.name === tokens[0])?.group === 'danger' ? tokens[0] : ''
       })()
 
+      /** 写回 localStorage；配额不足时裁剪最旧的一半重试，返回真正落盘的数组。 */
+      const persistHistory = react.useCallback((next) => {
+        const storage = window?.localStorage
+        if (writeHistoryStorage(storage, HISTORY_STORAGE_KEY, next)) return next
+        const trimmed = next.slice(0, Math.max(1, Math.floor(next.length / 2)))
+        if (trimmed.length < next.length && writeHistoryStorage(storage, HISTORY_STORAGE_KEY, trimmed)) {
+          notify('warn', `本地存储空间不足，历史已裁剪至 ${trimmed.length} 条`)
+          return trimmed
+        }
+        notify('error', '本地存储空间不足，历史未能保存')
+        return next
+      }, [notify])
+
+      const saveHistoryConfig = () => {
+        const next = normalizeHistoryConfig(historyDraft)
+        if (!writeHistoryStorage(window?.localStorage, HISTORY_CONFIG_KEY, next)) {
+          notify('error', '本地存储不可用，历史设置未保存')
+          return
+        }
+        setHistoryConfig(next)
+        setHistoryDraft(next)
+        // 调小上限导致超限时也不立即删：与主流程一致，交由提示 + 下次执行时裁剪。
+        notify('success', `历史设置已保存：保留 ${next.limit} 条`)
+      }
+
+      const deleteHistoryCommand = (command) => {
+        setHistory(persistHistory(removeHistoryEntry(history, { command })))
+        if (expandedCommand === command) { setExpandedCommand(''); setExpandedRun(-1) }
+        setHistoryIndex(-1)
+      }
+
+      const deleteHistoryRun = (command, at) => {
+        setHistory(persistHistory(removeHistoryEntry(history, { command, at })))
+        setExpandedRun(-1)
+        setHistoryIndex(-1)
+      }
+
+      const clearAllHistory = () => {
+        if (!confirmClearHistory) { setConfirmClearHistory(true); return }
+        setHistory(persistHistory([]))
+        setExpandedCommand('')
+        setExpandedRun(-1)
+        setHistoryIndex(-1)
+        setConfirmClearHistory(false)
+        notify('success', '历史已清空')
+      }
+
       const runCommand = async () => {
         const text = command.trim()
         if (!text) { notify('error', '请输入命令'); return }
@@ -1044,10 +1407,30 @@ window.__ModuleLoader__.load({
         setShowSuggest(false)
         const started = Date.now()
         const response = await callBridge('/execute', { connectionId: effectiveActiveId, command: text })
+        const elapsedMs = Date.now() - started
         setRunning(false)
-        setElapsed(Date.now() - started)
-        const trimmed = { command: text, at: new Date().toLocaleTimeString(), ok: response.ok }
-        setHistory((prev) => [trimmed, ...prev.filter((h) => h.command !== text)].slice(0, 50))
+        setElapsed(elapsedMs)
+        // 成功与失败都记入历史；结果按当前配置截断后保存，便于逐次回看。
+        const resultText = response.ok
+          ? formatValue(response.value, 'raw')
+          : (response.message ?? '执行失败')
+        let next = buildCommandHistory(history, {
+          command: text,
+          at: new Date().toISOString(),
+          ok: response.ok,
+          elapsedMs,
+          result: resultText,
+        }, historyConfig)
+        // 超限规则：若上一轮遗留的超限用户未自行清理，则先把新命令加入，
+        // 再从列表末尾（最早执行）删除，直到回到上限条数——新命令一定保留。
+        if (history.length > historyConfig.limit) {
+          const trimmed = trimHistoryToLimit(next, historyConfig)
+          next = trimmed.history
+          if (trimmed.removed.length > 0) {
+            notify('info', `历史超出上限，已自动删除最早的命令：${trimmed.removed.join('、')}`)
+          }
+        }
+        setHistory(persistHistory(next))
         setHistoryIndex(-1)
         if (!response.ok) {
           setResult({ error: response.message ?? '执行失败' })
@@ -1055,6 +1438,13 @@ window.__ModuleLoader__.load({
           return
         }
         setResult({ value: response.value })
+      }
+
+      const copyCommandResult = async () => {
+        if (result === undefined) { notify('info', '暂无结果可复制'); return }
+        const text = result.error ? `错误：${result.error}` : formatValue(result.value, resultMode)
+        const ok = await copyTextToClipboard(text)
+        notify(ok ? 'success' : 'error', ok ? '结果已复制' : '复制失败，请手动选择文本')
       }
 
       const pickHistory = (delta) => {
@@ -1084,14 +1474,24 @@ window.__ModuleLoader__.load({
           setSuggestIndex((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1))
           return
         }
+        // Enter 的三种语义：
+        // 1) 候选列表有高亮项（↑/↓ 选过）→ 回车确认该候选；
+        // 2) 输入还只是命令前缀（不是完整命令）且候选可见 → 回车补全第一条，
+        //    避免输入半截命令后回车变成死胡同；
+        // 3) 其它情况（输入已是完整合法命令 / 没有候选）→ 回车换行。
+        // 执行命令始终走「执行」按钮，避免误执行。
+        // Shift+Enter 永远只换行，用来在命令里另起一行。
         if (e.key === 'Enter') {
-          e.preventDefault()
-          // 有高亮候选时先补全命令，不直接执行，避免误执行。
-          if (showSuggest && suggestIndex >= 0 && suggestions[suggestIndex]) {
-            applySuggestion(suggestions[suggestIndex])
-          } else {
-            void runCommand()
+          if (e.shiftKey) { setShowSuggest(false); return }
+          const picked = suggestIndex >= 0
+            ? suggestions[suggestIndex]
+            : (isExactCommand(command, catalog) ? undefined : suggestions[0])
+          if (showSuggest && picked) {
+            e.preventDefault()
+            applySuggestion(picked)
+            return
           }
+          setShowSuggest(false)
           return
         }
         if (e.key === 'Escape') { setShowSuggest(false); setSuggestIndex(-1); return }
@@ -1349,6 +1749,8 @@ window.__ModuleLoader__.load({
             onSelectConnection: setActiveId,
             notify,
             makeWritable: makeConnectionWritable,
+            escapeChars: state.escapeChars ?? DEFAULT_ESCAPE_CHARS,
+            onSaveEscapeChars: saveEscapeChars,
           })),
         tab === 'workbench'
           ? h('div', null,
@@ -1368,12 +1770,19 @@ window.__ModuleLoader__.load({
               h('div', { style: { ...style.row, display: 'flex', gap: 8, alignItems: 'flex-end', position: 'relative' } },
                 h('div', { style: { flex: 1, position: 'relative' } },
                   h('label', { style: style.label }, '命令'),
-                  h('input', {
+                  h('textarea', {
+                    ref: commandRef,
+                    rows: 1,
                     style: {
                       ...style.mono,
+                      minHeight: COMMAND_INPUT_MIN_HEIGHT,
+                      maxHeight: COMMAND_INPUT_MAX_HEIGHT,
+                      lineHeight: 1.6,
+                      resize: 'none',
+                      overflowY: 'auto',
                       borderColor: command.trim() && catalog.length > 0 && !syntax.ok ? '#e66' : undefined,
                     },
-                    placeholder: '输入命令，如 GET mykey / HGETALL user:1，Tab 补全联想',
+                    placeholder: '输入命令，如 GET mykey / HGETALL user:1，可换行；Tab 补全联想，点「执行」运行',
                     value: command,
                     onChange: (e) => { setCommand(e.target.value); setShowSuggest(true); setSuggestIndex(-1) },
                     onFocus: () => setShowSuggest(true),
@@ -1432,24 +1841,151 @@ window.__ModuleLoader__.load({
                     border: resultMode === mode ? `1px solid ${theme.primary}` : style.button.border },
                   onClick: () => setResultMode(mode),
                 }, { raw: '原始', json: 'JSON', table: '表格', hex: '十六进制' }[mode])),
+                h('button', {
+                  type: 'button', style: { ...style.button, marginLeft: 6 },
+                  disabled: result === undefined,
+                  title: '复制当前显示的结果文本',
+                  onClick: () => void copyCommandResult(),
+                }, '复制结果'),
                 elapsed !== undefined ? h('span', { style: { fontSize: 12, opacity: 0.65, marginLeft: 'auto' } }, `耗时 ${elapsed}ms`) : null,
               ),
               h('pre', { style: style.output },
                 result === undefined
                   ? '执行命令后，结果会显示在这里。'
                   : (result.error ? `错误：${result.error}` : formatValue(result.value, resultMode))),
-              history.length > 0
-                ? h('div', { style: { marginTop: 12 } },
-                    h('label', { style: style.label }, '历史命令'),
-                    h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6 } },
-                      history.slice(0, 12).map((item, i) => h('button', {
-                        type: 'button', key: `${item.at}-${i}`,
-                        style: { ...style.button, borderColor: item.ok ? undefined : 'rgba(220,80,80,0.5)' },
-                        onClick: () => { setCommand(item.command); setShowSuggest(false) },
-                      }, item.command)),
+              h('div', { style: { marginTop: 12, borderTop: `1px solid ${theme.border}`, paddingTop: 10 } },
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+                  h('label', { style: { ...style.label, marginBottom: 0 } }, '历史命令'),
+                  h('span', { style: { fontSize: 12, opacity: 0.65 } }, `共 ${history.length} 条`),
+                  h('button', {
+                    type: 'button',
+                    style: { ...style.button, marginLeft: 'auto', color: confirmClearHistory ? '#e66' : undefined },
+                    onClick: clearAllHistory,
+                  }, confirmClearHistory ? '确认清空' : '清空'),
+                ),
+                // 超限提示：暂不删除，交由用户自行选择；继续执行下一条命令时才自动删最早的。
+                history.length > historyConfig.limit
+                  ? h('div', {
+                    style: {
+                      marginTop: 8, padding: '8px 10px', fontSize: 12, borderRadius: theme.radius,
+                      border: '1px solid var(--dsw-alias-state-warning-primary, #d99b00)',
+                      color: 'var(--dsw-alias-state-warning-primary, #d99b00)',
+                    },
+                  },
+                    `历史命令 ${history.length} 条，超过保留上限 ${historyConfig.limit} 条。请点某行的「删除」自行清理；否则下次执行命令时，将自动删除最早执行的命令。`)
+                  : null,
+                h('div', {
+                  style: {
+                    marginTop: 10, padding: '10px 12px', border: `1px solid ${theme.border}`,
+                    borderRadius: theme.radius, background: theme.card ?? 'transparent',
+                  },
+                },
+                  h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } },
+                    h('strong', { style: { fontSize: 13, color: theme.text } }, '历史设置'),
+                    h('span', { style: { fontSize: 12, opacity: 0.6 } }, '保存在本浏览器，不写入宿主配置'),
+                  ),
+                  h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 16, marginTop: 10 } },
+                    h('div', { style: { flex: '1 1 240px', minWidth: 220 } },
+                      h('label', { style: { ...style.label, marginBottom: 4 } }, '保留命令数'),
+                      h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                        h('input', {
+                          type: 'number', min: HISTORY_LIMIT_RANGE.min, max: HISTORY_LIMIT_RANGE.max,
+                          value: historyDraft.limit,
+                          title: '最多保留多少条不同命令；同一命令重复执行只占一行，超出后丢弃最旧的命令',
+                          style: { ...style.input, width: 72, padding: '4px 6px' },
+                          onChange: (e) => setHistoryDraft((prev) => ({ ...prev, limit: e.target.value })),
+                        }),
+                        h('span', { style: { fontSize: 12, opacity: 0.7 } }, '条'),
+                      ),
+                      h('p', { style: { ...style.hint, marginTop: 4, marginBottom: 0 } },
+                        `按命令聚合，最多保留 ${historyDraft.limit || 20} 条；超出后丢弃最旧的命令。`),
                     ),
-                  )
-                : null,
+                    h('div', { style: { flex: '1 1 300px', minWidth: 260 } },
+                      h('label', { style: { ...style.label, marginBottom: 4 } }, '执行结果上限'),
+                      h('label', {
+                        title: '关闭后每条结果完整保存，可能占用更多浏览器存储空间',
+                        style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' },
+                      },
+                        h('input', {
+                          type: 'checkbox', checked: historyDraft.truncate,
+                          style: { width: 14, height: 14, margin: 0, accentColor: theme.primary },
+                          onChange: (e) => setHistoryDraft((prev) => ({ ...prev, truncate: e.target.checked })),
+                        }), '超过上限时截断'),
+                      h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 } },
+                        h('input', {
+                          type: 'number', min: RESULT_LIMIT_RANGE.min, max: RESULT_LIMIT_RANGE.max, step: 512,
+                          value: historyDraft.resultLimit, disabled: !historyDraft.truncate,
+                          title: '单次执行的结果上限，不是所有历史共用的总上限',
+                          style: { ...style.input, width: 96, padding: '4px 6px', opacity: historyDraft.truncate ? 1 : 0.5 },
+                          onChange: (e) => setHistoryDraft((prev) => ({ ...prev, resultLimit: e.target.value })),
+                        }),
+                        h('span', { style: { fontSize: 12, opacity: 0.7 } }, '字节 / 次'),
+                      ),
+                      h('p', { style: { ...style.hint, marginTop: 4, marginBottom: 0 } },
+                        historyDraft.truncate
+                          ? `每次执行的结果单独计算上限（当前 ${historyDraft.resultLimit || 8192} 字节 ≈ ${Math.round((Number(historyDraft.resultLimit) || 8192) / 1024)} KB），超出截断并标注；不是所有历史共用的总量。`
+                          : '已关闭截断：每次执行的结果完整保存，占用更多本地空间。'),
+                    ),
+                  ),
+                  h('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: 10 } },
+                    h('button', { type: 'button', style: style.button, onClick: saveHistoryConfig }, '保存设置'),
+                  ),
+                ),
+                history.length === 0
+                  ? h('p', { style: style.hint }, '暂无历史。执行命令后按命令聚合成一行，记录次数、每次时间与结果。')
+                  : h('div', { style: { marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4 } },
+                      history.map((item) => {
+                        const expanded = expandedCommand === item.command
+                        const runs = Array.isArray(item.runs) ? item.runs : []
+                        return h('div', {
+                          key: item.command,
+                          style: { border: `1px solid ${theme.border}`, borderRadius: theme.radius, padding: '6px 8px' },
+                        },
+                          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                            h('button', {
+                              type: 'button', title: item.command,
+                              style: { ...style.button, fontFamily: 'monospace', maxWidth: '50%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                              onClick: () => { setCommand(item.command); setShowSuggest(false) },
+                            }, item.command),
+                            h('span', { style: { fontSize: 12, fontWeight: 600, color: theme.primary } }, `×${item.count ?? runs.length}`),
+                            h('span', { style: { fontSize: 12, opacity: 0.6 } }, `最近 ${formatHistoryTime(item.lastAt)}`),
+                            h('button', {
+                              type: 'button', style: style.button,
+                              onClick: () => { setExpandedCommand(expanded ? '' : item.command); setExpandedRun(-1) },
+                            }, expanded ? '收起' : `展开(${runs.length})`),
+                            h('button', {
+                              type: 'button', style: { ...style.button, marginLeft: 'auto', color: '#e66' },
+                              onClick: () => deleteHistoryCommand(item.command),
+                            }, '删除'),
+                          ),
+                          expanded
+                            ? h('div', { style: { marginTop: 6, borderTop: `1px solid ${theme.border}`, paddingTop: 6, display: 'flex', flexDirection: 'column', gap: 6 } },
+                                runs.map((run, i) => h('div', { key: `${run.at}-${i}`, style: { fontSize: 12 } },
+                                  h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                                    h('span', null, formatHistoryTime(run.at)),
+                                    h('span', { style: { color: run.ok ? '#5a5' : '#e66' } }, run.ok ? '成功' : '失败'),
+                                    run.elapsedMs !== undefined ? h('span', { style: { opacity: 0.65 } }, `${run.elapsedMs}ms`) : null,
+                                    run.truncated ? h('span', { style: { opacity: 0.65 } }, '已截断') : null,
+                                    h('button', {
+                                      type: 'button', style: style.button,
+                                      onClick: () => setExpandedRun(expandedRun === i ? -1 : i),
+                                    }, expandedRun === i ? '隐藏结果' : '查看结果'),
+                                    h('button', {
+                                      type: 'button', style: { ...style.button, color: '#e66' },
+                                      onClick: () => deleteHistoryRun(item.command, run.at),
+                                    }, '删除'),
+                                  ),
+                                  expandedRun === i
+                                    ? h('pre', { style: { ...style.output, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all', marginTop: 4 } },
+                                        run.result || '(空结果)')
+                                    : null,
+                                )),
+                              )
+                            : null,
+                        )
+                      }),
+                    ),
+              ),
             )
 
           : tab === 'connections'
@@ -1511,6 +2047,10 @@ window.__ModuleLoader__.load({
                       h('span', { style: { display: 'flex', flexShrink: 0 }, onClick: (e) => e.stopPropagation() },
                         h('button', { type: 'button', style: iconButton, title: '在此新建连接',
                           disabled: !state.writable, onClick: () => startNew('') }, '🔗'),
+                        // 根目录也要能建子目录：parent 固定为空串，表示建在第一层，
+                        // 不能跟随 folderScope，否则选了子目录时会变成同级目录。
+                        h('button', { type: 'button', style: iconButton, title: '在根目录下新建子目录',
+                          disabled: !state.writable, onClick: () => startNewFolder('') }, '＋'),
                       ),
                     ),
                     rootOpen && rootConnections.length > 0
@@ -1736,6 +2276,9 @@ window.__ModuleLoader__.load({
       const notify = props.notify ?? (() => {})
       const makeWritable = props.makeWritable
       const [pattern, setPattern] = react.useState('*')
+      // 转义符号：来自插件配置，编辑后由父组件走 /mutate 持久化，全局生效。
+      const [escapeDraft, setEscapeDraft] = react.useState(props.escapeChars ?? DEFAULT_ESCAPE_CHARS)
+      const [savingEscape, setSavingEscape] = react.useState(false)
       const [keys, setKeys] = react.useState([])
       const [tree, setTree] = react.useState([])
       const [meta, setMeta] = react.useState({})
@@ -1769,6 +2312,20 @@ window.__ModuleLoader__.load({
       react.useEffect(() => () => {
         if (dragCleanupRef.current) dragCleanupRef.current()
       }, [])
+
+      // 外部（如跨窗口同步）改了配置时，同步到本地草稿；不打断用户正在输入的值。
+      react.useEffect(() => {
+        setEscapeDraft(props.escapeChars ?? DEFAULT_ESCAPE_CHARS)
+      }, [props.escapeChars])
+
+      const applyEscapeChars = async () => {
+        if (typeof props.onSaveEscapeChars !== 'function') return
+        setSavingEscape(true)
+        const ok = await props.onSaveEscapeChars(escapeDraft)
+        setSavingEscape(false)
+        // 保存成功后按新符号重扫一次，立即能看到效果。
+        if (ok) reloadKeys(pattern)
+      }
 
       const startResize = (event) => {
         event.preventDefault()
@@ -1805,7 +2362,7 @@ window.__ModuleLoader__.load({
           ? '连接为只读模式：请到「连接管理」→ 编辑该连接 → 取消勾选「只读模式」并保存。'
           : ''
 
-      const loadKeys = react.useCallback(async (nextPattern, nextCursor = '0') => {
+      const loadKeys = react.useCallback(async (nextPattern, nextCursor = '0', append = false) => {
         if (!connectionId) return
         setKeysLoading(true)
         const response = await callBridge('/key-browser/keys', {
@@ -1813,8 +2370,19 @@ window.__ModuleLoader__.load({
         })
         setKeysLoading(false)
         if (!response.ok) { notify('error', response.message ?? '读取键列表失败'); return }
-        setKeys(response.value?.keys ?? [])
-        setTree(response.value?.tree ?? [])
+        const pageKeys = response.value?.keys ?? []
+        const pageTree = response.value?.tree ?? []
+        if (append) {
+          // 累加模式：保留已加载的键，逐步展示后面的页；键树同步归并、去重。
+          setKeys((prev) => {
+            const seen = new Set(prev)
+            return [...prev, ...pageKeys.filter((k) => !seen.has(k) && (seen.add(k), true))]
+          })
+          setTree((prev) => mergeKeyTrees(prev, pageTree))
+        } else {
+          setKeys(pageKeys)
+          setTree(pageTree)
+        }
         setMeta(response.value ?? {})
         setPageCursor(nextCursor)
         setHasMore(response.value?.hasMore === true)
@@ -1839,6 +2407,19 @@ window.__ModuleLoader__.load({
         const prev = cursorStack[cursorStack.length - 1]
         setCursorStack((stack) => stack.slice(0, -1))
         void loadKeys(pattern, prev)
+      }
+
+      /**
+       * 加载更多：在当前累加结果后面追加下一页，保留已展示的键。
+       * 与「下一页」的区别是下一页替换整页、加载更多逐步累加。
+       * append 时把当前游标记入访问栈，使「上一页」仍可回退。
+       */
+      const loadMore = () => {
+        if (!hasMore || keysLoading) return
+        const next = meta.nextCursor
+        if (!next || next === pageCursor) return
+        setCursorStack((prev) => [...prev, pageCursor])
+        void loadKeys(pattern, next, true)
       }
 
       const loadDetail = react.useCallback(async (key) => {
@@ -2116,6 +2697,16 @@ window.__ModuleLoader__.load({
         )
       }
 
+      const copySelectedKey = async () => {
+        const ok = await copyTextToClipboard(selected)
+        notify(ok ? 'success' : 'error', ok ? '键名已复制' : '复制失败，请手动选择文本')
+      }
+
+      const copySelectedValue = async () => {
+        const ok = await copyTextToClipboard(valueText)
+        notify(ok ? 'success' : 'error', ok ? '值已复制' : '复制失败，请手动选择文本')
+      }
+
       const detailPanel = () => {
         if (!selected) {
           return h('div', { style: { ...style.card, cursor: 'default', minHeight: 200 } },
@@ -2129,6 +2720,11 @@ window.__ModuleLoader__.load({
         return h('div', null,
           h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 } },
             h('strong', { style: { fontSize: 12, fontFamily: 'monospace', wordBreak: 'break-all' } }, selected),
+            h('button', {
+              type: 'button', style: { ...style.button, minHeight: 22, padding: '2px 8px', fontSize: 11 },
+              title: '复制完整键名',
+              onClick: () => void copySelectedKey(),
+            }, '复制键名'),
             h('span', { style: { fontSize: 11, padding: '1px 6px', border: `1px solid ${theme.border}`, borderRadius: 10 } }, detail.type),
             h('span', { style: { fontSize: 12, opacity: 0.7 } }, `TTL ${detail.ttlText}`),
             h('span', { style: { marginLeft: 'auto', display: 'flex', gap: 6 } },
@@ -2160,9 +2756,14 @@ window.__ModuleLoader__.load({
           detail.unsupported
             ? h('p', { style: style.hint }, '该类型暂不支持内容展示，可使用命令工作台查看。')
             : h('div', null,
-                h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', margin: '8px 0' } },
+                h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', margin: '8px 0' } },
                   ['raw', 'json', 'table', 'hex'].map((mode) =>
                     modeButton(mode, { raw: '原始', json: 'JSON', table: '表格', hex: '十六进制' }[mode])),
+                  h('button', {
+                    type: 'button', style: { ...style.button, minHeight: 24 },
+                    title: '复制当前视图显示的完整内容',
+                    onClick: () => void copySelectedValue(),
+                  }, '复制值'),
                   h('span', { style: { marginLeft: 'auto', fontSize: 12, opacity: 0.65 } },
                     `共 ${detail.total ?? entries.length} ${detail.unit ?? '项'}`),
                 ),
@@ -2200,6 +2801,26 @@ window.__ModuleLoader__.load({
             `第 ${cursorStack.length + 1} 页 · ${keys.length} 个键${hasMore ? ' · 还有更多' : ''}`),
           smallButton('上一页', goPrevPage, keysLoading || cursorStack.length === 0),
           smallButton('下一页', goNextPage, keysLoading || !hasMore),
+          smallButton('加载更多', loadMore, keysLoading || !hasMore, false,
+            '保留已显示的键，在后面追加下一页，逐步浏览更多结果'),
+        ),
+        // 转义符号配置：键名里含 [ ] { } 等符号时按字面量匹配，而非 glob 语法。
+        // 留空表示不转义任何符号；保存后对当前模式立即重扫。
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+          h('label', { style: { ...style.label, marginBottom: 0, flexShrink: 0 },
+            title: '这些符号在匹配模式里按字面字符处理，而不是 glob 语法。留空则不转义。' },
+            '按字面匹配的符号'),
+          h('input', {
+            style: { ...style.mono, flex: '0 1 120px', width: 'auto' },
+            placeholder: '[]{}',
+            title: '例如 []{} ；想匹配别的符号就加进去，多个符号直接连写',
+            value: escapeDraft,
+            onChange: (e) => setEscapeDraft(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') void applyEscapeChars() },
+          }),
+          smallButton('保存符号', () => void applyEscapeChars(), savingEscape),
+          h('span', { style: { fontSize: 12, opacity: 0.7 } },
+            '默认 []{}；键名含这些符号却搜不到时，把符号加进来再保存'),
         ),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
           h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' } },
@@ -2465,12 +3086,28 @@ window.__ModuleLoader__.load({
     exports.expandFolderPaths = expandFolderPaths
     exports.buildFolderTree = buildFolderTree
     exports.findFolderNode = findFolderNode
+    exports.mergeKeyTrees = mergeKeyTrees
     exports.connectionLabel = connectionLabel
     exports.formatValue = formatValue
     exports.coerceConnectionField = coerceConnectionField
     exports.CONNECTION_FIELDS = CONNECTION_FIELDS
     exports.checkSyntax = checkSyntax
     exports.suggestCommands = suggestCommands
+    exports.HISTORY_STORAGE_KEY = HISTORY_STORAGE_KEY
+    exports.HISTORY_CONFIG_KEY = HISTORY_CONFIG_KEY
+    exports.DEFAULT_HISTORY_CONFIG = DEFAULT_HISTORY_CONFIG
+    exports.normalizeHistoryConfig = normalizeHistoryConfig
+    exports.utf8ByteLength = utf8ByteLength
+    exports.truncateHistoryResult = truncateHistoryResult
+    exports.buildCommandHistory = buildCommandHistory
+    exports.trimHistoryToLimit = trimHistoryToLimit
+    exports.removeHistoryEntry = removeHistoryEntry
+    exports.formatHistoryTime = formatHistoryTime
+    exports.copyTextToClipboard = copyTextToClipboard
+    exports.autoGrowHeight = autoGrowHeight
+    exports.isExactCommand = isExactCommand
+    exports.COMMAND_INPUT_MIN_HEIGHT = COMMAND_INPUT_MIN_HEIGHT
+    exports.COMMAND_INPUT_MAX_HEIGHT = COMMAND_INPUT_MAX_HEIGHT
     return module.exports
   },
 })

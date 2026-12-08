@@ -89,6 +89,9 @@ test('界面提供命令工作台、连接管理与安全策略三个标签页',
   assert.match(source, /连接管理/)
   assert.match(source, /安全策略/)
   assert.match(source, /只读模式/)
+  // 根目录也要能建子目录：根目录行带独立的「＋」按钮，parent 固定为空串。
+  assert.match(source, /在根目录下新建子目录/)
+  assert.match(source, /startNewFolder\(''\)/)
   assert.match(source, /高危命令黑名单/)
   assert.match(source, /命令白名单/)
   // 连接编辑表单必须有只读开关：此前两页互相踢皮球，用户找不到改只读的入口。
@@ -112,6 +115,10 @@ test('键值浏览提供左侧键树、右侧值视图与安全开关', () => {
   const source = fs.readFileSync(CLIENT_BUNDLE, 'utf8')
   assert.match(source, /tabButton\('browser', '键值浏览'\)/)
   const body = functionBody(source, 'KeyBrowser')
+  // 转义符号可配置：默认 []{}，可编辑并持久化，无需改代码即可支持别的符号。
+  assert.match(body, /按字面匹配的符号/)
+  assert.match(body, /onSaveEscapeChars/)
+  assert.match(body, /DEFAULT_ESCAPE_CHARS/)
   assert.match(body, /\/key-browser\/keys/)
   assert.match(body, /\/key-browser\/detail/)
   assert.match(body, /\/key-browser\/write/)
@@ -139,6 +146,34 @@ test('键值浏览提供左侧键树、右侧值视图与安全开关', () => {
   assert.match(body, /cursorStack/)
   assert.match(body, /下一页/)
   assert.match(body, /上一页/)
+  // 累加式「加载更多」：逐步展示后面的页，已加载的键不被替换掉。
+  assert.match(body, /加载更多/)
+  assert.match(body, /loadKeys\(pattern, next, true\)/)
+})
+
+test('mergeKeyTrees 跨页归并键树：folder 合并、key 去重、排序稳定', () => {
+  const { exports } = loadBundle()
+  const a = [
+    { type: 'folder', label: 'artifact', path: 'artifact', children: [
+      { type: 'key', label: 'artifact:a', key: 'artifact:a' },
+    ] },
+    { type: 'key', label: 'plain', key: 'plain' },
+  ]
+  const b = [
+    { type: 'folder', label: 'artifact', path: 'artifact', children: [
+      { type: 'key', label: 'artifact:a', key: 'artifact:a' }, // 重复键
+      { type: 'key', label: 'artifact:b', key: 'artifact:b' },
+    ] },
+    { type: 'folder', label: 'demo', path: 'demo', children: [
+      { type: 'key', label: 'demo:x', key: 'demo:x' },
+    ] },
+  ]
+  const merged = JSON.parse(JSON.stringify(exports.mergeKeyTrees(a, b)))
+  assert.deepEqual(merged.map((n) => n.path ?? n.key), ['artifact', 'demo', 'plain'])
+  const artifact = merged.find((n) => n.path === 'artifact')
+  assert.deepEqual(artifact.children.map((n) => n.key), ['artifact:a', 'artifact:b'])
+  // 不修改入参
+  assert.equal(a[0].children.length, 1)
 })
 
 test('界面包含命令执行、历史与四种结果格式', () => {
@@ -479,4 +514,242 @@ test('连接字段转换：host/username 原样保留，只有 number 字段转�
   // 数字字段填非数字仍然拦截，且报错用中文 label。
   assert.deepEqual(coerce('port', '6379x'), { ok: false })
   assert.deepEqual(errors, [{ kind: 'error', text: '「端口」必须是数字' }])
+})
+
+test('命令历史配置归一化：默认值、字符串数字、边界裁剪与截断开关', () => {
+  const { exports } = loadBundle()
+  const norm = (input) => JSON.parse(JSON.stringify(exports.normalizeHistoryConfig(input)))
+  assert.deepEqual(norm(undefined), { limit: 20, truncate: true, resultLimit: 8192 })
+  assert.deepEqual(norm({ limit: '5', resultLimit: '2048', truncate: false }),
+    { limit: 5, truncate: false, resultLimit: 2048 })
+  assert.deepEqual(norm({ limit: 0, resultLimit: 1 }),
+    { limit: 1, truncate: true, resultLimit: 512 })
+  assert.deepEqual(norm({ limit: 9999, resultLimit: 99999999 }),
+    { limit: 200, truncate: true, resultLimit: 1024 * 1024 })
+})
+
+test('命令历史 UTF-8 字节计数与截断：中文/emoji 不会截成半个字', () => {
+  const { exports } = loadBundle()
+  assert.equal(exports.utf8ByteLength('abc'), 3)
+  assert.equal(exports.utf8ByteLength('中文'), 6)
+  assert.equal(exports.utf8ByteLength('😀'), 4)
+  const plain = JSON.parse(JSON.stringify(exports.truncateHistoryResult('hello world', { resultLimit: 512 })))
+  assert.deepEqual(plain, { text: 'hello world', bytes: 11, truncated: false })
+  // 默认上限 8192 字节，用 3000 个中文（9000 字节）触发截断。
+  const cut = JSON.parse(JSON.stringify(exports.truncateHistoryResult('中'.repeat(3000), {})))
+  assert.equal(cut.truncated, true)
+  assert.equal(cut.bytes, 9000)
+  // 8192 字节正好容纳 2730 个中文（8190 字节），第 2731 个会被截掉。
+  assert.ok(cut.text.startsWith('中'.repeat(2730)))
+  assert.match(cut.text, /已截断：原 9000 字节，上限 8192 字节/)
+  const noCut = JSON.parse(JSON.stringify(exports.truncateHistoryResult('中'.repeat(3000), { truncate: false })))
+  assert.equal(noCut.text, '中'.repeat(3000))
+  assert.equal(noCut.truncated, false)
+})
+
+test('命令历史按命令聚合并累加次数，保留每次时间与结果，超限暂不裁剪', () => {
+  const { exports } = loadBundle()
+  const cfg = { limit: 2, truncate: true, resultLimit: 8192 }
+  const raw = []
+  let h = JSON.parse(JSON.stringify(exports.buildCommandHistory(raw,
+    { command: 'GET foo', at: '2026-12-08T10:00:00.000Z', ok: true, elapsedMs: 12, result: 'v1' }, cfg)))
+  h = JSON.parse(JSON.stringify(exports.buildCommandHistory(h,
+    { command: 'GET foo', at: '2026-12-08T10:01:00.000Z', ok: false, elapsedMs: 8, result: 'ERR unknown' }, cfg)))
+  assert.equal(h.length, 1)
+  assert.equal(h[0].command, 'GET foo')
+  assert.equal(h[0].count, 2)
+  assert.equal(h[0].runs.length, 2)
+  assert.equal(h[0].runs[0].at, '2026-12-08T10:01:00.000Z')
+  assert.equal(h[0].runs[0].ok, false)
+  assert.equal(h[0].runs[0].result, 'ERR unknown')
+  assert.equal(h[0].runs[1].at, '2026-12-08T10:00:00.000Z')
+  assert.equal(h[0].lastAt, '2026-12-08T10:01:00.000Z')
+  h = JSON.parse(JSON.stringify(exports.buildCommandHistory(h,
+    { command: 'PING', at: '2026-12-08T10:02:00.000Z', ok: true, elapsedMs: 1, result: 'PONG' }, cfg)))
+  h = JSON.parse(JSON.stringify(exports.buildCommandHistory(h,
+    { command: 'DBSIZE', at: '2026-12-08T10:03:00.000Z', ok: true, elapsedMs: 2, result: '10' }, cfg)))
+  assert.deepEqual(h.map((item) => item.command), ['DBSIZE', 'PING', 'GET foo'])
+  assert.equal(h.length, 3, '聚合不裁剪，超限状态保留供 UI 提示')
+  // 不改入参
+  assert.deepEqual(raw, [])
+})
+
+test('trimHistoryToLimit 只在下次执行时删列表末尾（最早执行）的命令', () => {
+  const { exports } = loadBundle()
+  const cfg = { limit: 2 }
+  const history = [
+    { command: 'C', count: 1, lastAt: '2026-12-08T10:03:00.000Z', runs: [] },
+    { command: 'B', count: 1, lastAt: '2026-12-08T10:02:00.000Z', runs: [] },
+    { command: 'A', count: 1, lastAt: '2026-12-08T10:01:00.000Z', runs: [] },
+  ]
+  const result = JSON.parse(JSON.stringify(exports.trimHistoryToLimit(history, cfg)))
+  assert.deepEqual(result.history.map((i) => i.command), ['C', 'B'], '删末尾最早执行的 A')
+  assert.deepEqual(result.removed, ['A'])
+  assert.equal(history.length, 3, '不改入参')
+  // 未超限不删
+  const within = JSON.parse(JSON.stringify(exports.trimHistoryToLimit(history.slice(0, 2), cfg)))
+  assert.deepEqual(within, { history: history.slice(0, 2), removed: [] })
+  // 时间戳相同时按列表顺序，删末尾那条
+  const tied = [
+    { command: 'X', lastAt: 't', runs: [] },
+    { command: 'Y', lastAt: 't', runs: [] },
+    { command: 'Z', lastAt: 't', runs: [] },
+  ]
+  const tiedResult = JSON.parse(JSON.stringify(exports.trimHistoryToLimit(tied, cfg)))
+  assert.deepEqual(tiedResult.history.map((i) => i.command), ['X', 'Y'])
+  assert.deepEqual(tiedResult.removed, ['Z'])
+})
+
+test('命令历史删除：单次执行 count 减一、删整条命令、清空全部', () => {
+  const { exports } = loadBundle()
+  const { buildCommandHistory, removeHistoryEntry } = exports
+  const cfg = { limit: 20, truncate: true, resultLimit: 8192 }
+  let h = buildCommandHistory([], { command: 'GET foo', at: 't1', ok: true, result: 'a' }, cfg)
+  h = buildCommandHistory(h, { command: 'GET foo', at: 't2', ok: true, result: 'b' }, cfg)
+  h = buildCommandHistory(h, { command: 'PING', at: 't3', ok: true, result: 'PONG' }, cfg)
+  const one = JSON.parse(JSON.stringify(removeHistoryEntry(h, { command: 'GET foo', at: 't2' })))
+  assert.equal(one.find((i) => i.command === 'GET foo').count, 1)
+  assert.deepEqual(one.find((i) => i.command === 'GET foo').runs.map((r) => r.at), ['t1'])
+  const whole = JSON.parse(JSON.stringify(removeHistoryEntry(h, { command: 'GET foo' })))
+  assert.deepEqual(whole.map((i) => i.command), ['PING'])
+  assert.deepEqual(JSON.parse(JSON.stringify(removeHistoryEntry(h, { all: true }))), [])
+  assert.equal(h.length, 2, '3 次执行聚合成 2 条命令，删除不改入参')
+  assert.equal(h.find((i) => i.command === 'GET foo').count, 2)
+})
+
+test('历史时间格式稳定为 MM-DD HH:mm:ss', () => {
+  const { exports } = loadBundle()
+  assert.equal(exports.formatHistoryTime('2026-12-08T10:03:04.000Z'), '12-08 18:03:04')
+  assert.equal(exports.formatHistoryTime(undefined), '')
+})
+
+test('命令工作台历史 UI 提供逐行列表、结果查看、删除与三项配置', () => {
+  const source = fs.readFileSync(CLIENT_BUNDLE, 'utf8')
+  assert.match(source, /HISTORY_STORAGE_KEY/)
+  assert.match(source, /HISTORY_CONFIG_KEY/)
+  assert.match(source, /保存设置/)
+  assert.match(source, /执行结果上限/)
+  assert.match(source, /超过上限时截断/)
+  assert.match(source, /字节 \/ 次/)
+  assert.match(source, /不是所有历史共用的总量/)
+  assert.match(source, /确认清空/)
+  assert.match(source, /查看结果/)
+  assert.match(source, /展开\(\$\{runs\.length\}\)/)
+  assert.match(source, /×\$\{item\.count \?\? runs\.length\}/)
+  assert.match(source, /deleteHistoryRun/)
+  assert.match(source, /deleteHistoryCommand/)
+})
+
+test('copyTextToClipboard 优先 Clipboard API，失败降级 textarea + execCommand', async () => {
+  const { exports } = loadBundle()
+  const copy = exports.copyTextToClipboard
+
+  // 主路径：Clipboard API 可用
+  const written = []
+  const ok1 = await copy('hello', { navigator: { clipboard: { writeText: async (t) => written.push(t) } } })
+  assert.equal(ok1, true)
+  assert.deepEqual(written, ['hello'])
+
+  // Clipboard API 抛错时降级：textarea 写入 document.body 后 execCommand 复制，再清理
+  const appended = []
+  const removed = []
+  let selected = ''
+  let copied = ''
+  const area = {
+    value: '', style: {},
+    setAttribute() {},
+    select() { selected = this.value },
+    setSelectionRange() {},
+  }
+  const doc = {
+    createElement: () => area,
+    body: {
+      appendChild: (node) => appended.push(node),
+      removeChild: (node) => removed.push(node),
+    },
+    execCommand: (cmd) => { copied = cmd === 'copy' ? area.value : ''; return true },
+  }
+  const ok2 = await copy('中文值', {
+    navigator: { clipboard: { writeText: async () => { throw new Error('denied') } } },
+    document: doc,
+  })
+  assert.equal(ok2, true)
+  assert.equal(selected, '中文值')
+  assert.equal(copied, '中文值')
+  assert.equal(appended.length, 1)
+  assert.equal(removed.length, 1, '降级节点必须清理，避免 DOM 泄漏')
+
+  // 两条路径都失败时返回 false，不抛异常
+  const ok3 = await copy('x', {
+    navigator: { clipboard: { writeText: async () => { throw new Error('denied') } } },
+    document: { createElement: () => { throw new Error('no dom') } },
+  })
+  assert.equal(ok3, false)
+})
+
+test('三处复制按钮：命令结果、键名、键值都提供复制入口', () => {
+  const source = fs.readFileSync(CLIENT_BUNDLE, 'utf8')
+  assert.match(source, /复制结果/)
+  assert.match(source, /复制键名/)
+  assert.match(source, /复制值/)
+  assert.match(source, /copyCommandResult/)
+  assert.match(source, /copySelectedKey/)
+  assert.match(source, /copySelectedValue/)
+  assert.match(source, /execCommand\?\.\('copy'\)/)
+})
+
+test('历史超限提示：暂缓删除，提示用户自行清理后再下次执行自动删最早', () => {
+  const source = fs.readFileSync(CLIENT_BUNDLE, 'utf8')
+  assert.match(source, /超过保留上限/)
+  assert.match(source, /将自动删除最早执行的命令/)
+  assert.match(source, /历史超出上限，已自动删除最早的命令/)
+})
+
+test('命令输入框自动扩展高度计算：下限、按内容增高、上限封顶、非法值兜底', () => {
+  const { exports } = loadBundle()
+  assert.equal(exports.COMMAND_INPUT_MIN_HEIGHT, 34)
+  assert.equal(exports.COMMAND_INPUT_MAX_HEIGHT, 176)
+  assert.equal(exports.autoGrowHeight(20), 34, '低于下限取 min')
+  assert.equal(exports.autoGrowHeight(34), 34)
+  assert.equal(exports.autoGrowHeight(90), 90, '区间内按内容高度')
+  assert.equal(exports.autoGrowHeight(300), 176, '超过上限封顶，交由内部滚动')
+  assert.equal(exports.autoGrowHeight(undefined), 34, '非法值兜底为 min')
+  assert.equal(exports.autoGrowHeight(80, 40, 60), 60, '自定义上下限')
+})
+
+test('命令输入框为自动扩展 textarea，Enter 换行、执行走按钮', () => {
+  const source = fs.readFileSync(CLIENT_BUNDLE, 'utf8')
+  // onCommandKeyDown 是组件内箭头函数，用起止锚点截取其片段
+  const kStart = source.indexOf('const onCommandKeyDown = (e) => {')
+  const kEnd = source.indexOf('\n      const startNew = ', kStart)
+  assert.ok(kStart >= 0 && kEnd > kStart, '应存在 onCommandKeyDown 处理函数')
+  const keydown = source.slice(kStart, kEnd)
+  // 输入框换成 textarea 并挂 ref 自动增高
+  assert.match(source, /h\('textarea', \{/)
+  assert.match(source, /ref: commandRef/)
+  assert.match(source, /el\.style\.height = '\$?\{?auto/)
+  assert.match(source, /COMMAND_INPUT_MIN_HEIGHT/)
+  assert.match(source, /COMMAND_INPUT_MAX_HEIGHT/)
+  // Enter 只换行，不再 void runCommand()（该方法只在「执行」按钮的 onClick 里）
+  assert.match(keydown, /e\.key === 'Enter'/)
+  assert.doesNotMatch(keydown, /void runCommand\(\)/)
+  assert.match(source, /点「执行」运行/)
+  // Enter 在有高亮候选时确认补全，没有高亮时补全第一条；输入已是完整命令则只换行
+  assert.match(keydown, /suggestIndex >= 0/)
+  assert.match(keydown, /isExactCommand\(command, catalog\)/)
+  assert.match(keydown, /applySuggestion\(picked\)/)
+  assert.match(keydown, /e\.preventDefault\(\)/)
+  // Shift+Enter 强制换行
+  assert.match(keydown, /e\.shiftKey/)
+})
+
+test('isExactCommand 区分「已敲完整命令」与「只敲了前缀」', () => {
+  const { exports } = loadBundle()
+  const catalog = [{ name: 'GET' }, { name: 'GETRANGE' }, { name: 'SET' }]
+  assert.equal(exports.isExactCommand('GET', catalog), true, 'GET 是完整命令')
+  assert.equal(exports.isExactCommand('get', catalog), true, '大小写不敏感')
+  assert.equal(exports.isExactCommand('GE', catalog), false, 'GE 只是前缀')
+  assert.equal(exports.isExactCommand('GET mykey', catalog), false, '含空格不是命令名')
+  assert.equal(exports.isExactCommand('', catalog), false)
+  assert.equal(exports.isExactCommand('GET', []), false, '目录为空时不算精确匹配')
 })

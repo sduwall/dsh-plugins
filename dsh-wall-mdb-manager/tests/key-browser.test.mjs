@@ -10,6 +10,7 @@ import {
   collectKeyTypes,
   collectScanPage,
   groupKeys,
+  normalizeEscapeChars,
   normalizePageOptions,
   normalizePattern,
 } from '../src/key-browser.js'
@@ -81,6 +82,46 @@ test('normalizePattern 与 clampLimit 收敛用户输入', () => {
   assert.equal(clampLimit(-3), 1)
   assert.equal(clampLimit(99999), 5000)
   assert.equal(clampLimit('12'), 12)
+})
+
+test('normalizePattern 自动转义字面方括号与花括号，兼容已转义输入与通配符', () => {
+  // 直觉输入：字面方括号键前缀应被转义，直接可用于匹配 [artifact]:...
+  assert.equal(normalizePattern('[artifact]*'), '\\[artifact\\]*')
+  assert.equal(normalizePattern('[artifact]:harbor:config'), '\\[artifact\\]:harbor:config')
+  // 花括号同样按字面量处理
+  assert.equal(normalizePattern('{tenant}*'), '\\{tenant\\}*')
+  assert.equal(normalizePattern('{tenant}:[artifact]:config'), '\\{tenant\\}:\\[artifact\\]:config')
+  // 已手动转义的不再重复转义
+  assert.equal(normalizePattern('\\[artifact\\]*'), '\\[artifact\\]*')
+  assert.equal(normalizePattern('\\{tenant\\}*'), '\\{tenant\\}*')
+  // 通配符与单字符通配不受影响
+  assert.equal(normalizePattern('*harbor*'), '*harbor*')
+  assert.equal(normalizePattern('key:?'), 'key:?')
+  // 混合场景
+  assert.equal(normalizePattern('[a-c]*'), '\\[a-c\\]*')
+})
+
+test('normalizeEscapeChars 整理配置：去重、忽略空白与反斜杠', () => {
+  assert.equal(normalizeEscapeChars(undefined).join(''), '[]{}')
+  assert.equal(normalizeEscapeChars('').join(''), '')
+  assert.equal(normalizeEscapeChars('[] {}').join(''), '[]{}')
+  assert.equal(normalizeEscapeChars('[]{}[]').join(''), '[]{}')
+  assert.equal(normalizeEscapeChars('[]\\{}').join(''), '[]{}')
+})
+
+test('normalizePattern 按自定义符号表转义，无需改代码即可支持别的符号', () => {
+  // 自定义符号表：圆括号也按字面量处理
+  assert.equal(normalizePattern('(foo)*', '[]{}()'), '\\(foo\\)*')
+  // 只有方括号时，花括号不再被转义
+  assert.equal(normalizePattern('{tenant}*', '[]'), '{tenant}*')
+  // 通配符号本身也可被配置成字面量
+  assert.equal(normalizePattern('key?*', '?'), 'key\\?*')
+  // 已转义的不重复转义
+  assert.equal(normalizePattern('\\(foo\\)*', '()'), '\\(foo\\)*')
+  // 符号表含正则元字符时不会构造出非法正则
+  assert.equal(normalizePattern('a^b-c*', '^-'), 'a\\^b\\-c*')
+  // 空符号表：模式原样返回
+  assert.equal(normalizePattern('[artifact]*', ''), '[artifact]*')
 })
 
 test('normalizePageOptions 保留 SCAN 游标且收敛分页参数', () => {

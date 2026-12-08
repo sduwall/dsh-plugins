@@ -12,6 +12,7 @@ import {
   MAX_STREAM_ITEMS,
   MAX_STRING_BYTES,
   MAX_ZSET_ITEMS,
+  DEFAULT_ESCAPE_CHARS,
   buildWriteCommand,
   collectKeyTypes,
   collectScanPage,
@@ -89,6 +90,10 @@ export const Config = Schema.object({
   // 目录路径集合（含空目录）。连接只用 group 记录自己所在路径，
   // 目录树由两者共同还原；数组整体 volatile 以便整体替换。
   folders: volatile(Schema.array(String).default([])),
+  // 键值浏览匹配模式里按字面量转义的符号串（如 "[]{}"）。
+  // Redis glob 的 [ ] 是字符类语法，键名里的字面方括号/花括号需转义才能搜到。
+  // 做成可配置项：遇到别的符号只需在这里追加，不必改代码。
+  patternEscapeChars: volatile(Schema.string().default(DEFAULT_ESCAPE_CHARS)),
 })
 
 /** 读取配置快照（解包 volatile）。 */
@@ -104,6 +109,7 @@ function makeSnapshot(source) {
     enabled: unwrap(current.enabled, false) === true,
     connections,
     folders,
+    patternEscapeChars: unwrap(current.patternEscapeChars, DEFAULT_ESCAPE_CHARS),
   }
 }
 
@@ -306,7 +312,8 @@ export async function apply(ctx, config) {
    */
   async function browseKeys(connectionId, options = {}) {
     const conn = requireBrowserConnection(connectionId)
-    const pattern = normalizePattern(options.pattern)
+    const snapshot = makeSnapshot(source)
+    const pattern = normalizePattern(options.pattern, snapshot.patternEscapeChars)
     const { cursor: startCursor, limit } = normalizePageOptions(options)
     const client = await ensureClient(conn)
     const page = await collectScanPage(

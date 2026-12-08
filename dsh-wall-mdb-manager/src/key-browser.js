@@ -8,6 +8,11 @@
 
 export const DEFAULT_SCAN_LIMIT = 500
 export const MAX_SCAN_LIMIT = 5000
+/**
+ * 默认按字面量转义的符号：Redis glob 的 `[` `]` 字符类，以及键名常见的花括号。
+ * 用户可在插件设置里改成任意符号串（如 `[]{}()`），无需改代码即可扩展。
+ */
+export const DEFAULT_ESCAPE_CHARS = '[]{}'
 /** 键值浏览翻页时每页默认条数，避免一次扫描返回过多键。 */
 export const DEFAULT_PAGE_SIZE = 200
 export const MAX_HASH_FIELDS = 500
@@ -17,12 +22,50 @@ export const MAX_ZSET_ITEMS = 300
 export const MAX_STREAM_ITEMS = 100
 export const MAX_STRING_BYTES = 512 * 1024
 
-/** 把用户输入 / 默认值收敛成安全的 SCAN 参数。 */
-export function normalizePattern(pattern) {
+/**
+ * 把用户配置的转义符号串整理成去重字符数组。
+ *
+ * 配置允许写成 `[]{}`、`[] {}`、`[]{}()` 等：空白只是可读分隔符，不作为符号；
+ * 反斜杠自身是转义符，不能当作待转义对象（否则会把 `\x` 变成 `\\x`）。
+ * 未配置时回退到 DEFAULT_ESCAPE_CHARS；显式配空串表示「不转义任何符号」。
+ */
+export function normalizeEscapeChars(value) {
+  if (value === undefined || value === null) return [...DEFAULT_ESCAPE_CHARS]
+  const chars = []
+  for (const ch of String(value)) {
+    if (ch === '\\' || /\s/.test(ch)) continue
+    if (!chars.includes(ch)) chars.push(ch)
+  }
+  return chars
+}
+
+/**
+ * 把用户输入的匹配模式收敛成 Redis glob 里安全的 SCAN 参数。
+ *
+ * Redis glob 里 `[` `]` 是字符类语法（如 `[a-c]`），而实际键名常带字面方括号
+ * （Harbor / npm scope 等，如 `[artifact]:...`）或花括号（模板变量、分组键等，
+ * 如 `{tenant}:...`）。用户输直觉的 `[artifact]*` 会被当成「匹配 a/r/t/i/f/c
+ * 单字符」从而匹配不到字面方括号键。
+ *
+ * 因此把「配置里列出的符号」中未转义的出现自动转义为字面字符；已转义的
+ * （前面带 `\`）保持原样。默认符号表为 `[]{}`，可在插件设置里改成任意符号串
+ * （如 `[]{}()`）以适配其它键名；通配符 `*` `?` 是否转义完全由配置决定。
+ */
+export function normalizePattern(pattern, escapeChars = DEFAULT_ESCAPE_CHARS) {
   if (pattern === undefined || pattern === null) return '*'
   const text = String(pattern).trim()
   if (text === '' || text.length > 256) return '*'
-  return text
+  // 逐字符扫描，避免把符号拼进正则（符号本身可能是 \ ] ^ - 等元字符）。
+  const escapeSet = new Set(normalizeEscapeChars(escapeChars))
+  if (escapeSet.size === 0) return text
+  let out = ''
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    // 已在转义序列里（前一个字符是反斜杠）的符号保持原样，不重复转义。
+    if (escapeSet.has(ch) && text[i - 1] !== '\\') out += '\\'
+    out += ch
+  }
+  return out
 }
 
 /** 限制一次浏览的规模，避免误点「刷新」把大库全扫一遍。 */
