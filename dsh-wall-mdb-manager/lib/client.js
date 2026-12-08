@@ -441,6 +441,22 @@ window.__ModuleLoader__.load({
       { key: 'maxRetriesPerRequest', label: '重试次数', placeholder: '1', number: true },
     ]
 
+    /**
+     * 把表单草稿里的单个字段转成提交值。只有显式标记 number 的字段才做数值转换；
+     * host / username 这类字符串字段必须原样保留（IP、主机名、ACL 用户名都可能含点或字母）。
+     * 返回 { ok:false } 表示数值字段非法，调用方据此中止保存。
+     */
+    function coerceConnectionField(key, value, fields, notify) {
+      const field = (fields ?? []).find((f) => f.key === key && f.number === true)
+      if (!field) return { ok: true, value }
+      const parsed = Number(value)
+      if (!Number.isFinite(parsed)) {
+        notify('error', `「${field.label ?? key}」必须是数字`)
+        return { ok: false }
+      }
+      return { ok: true, value: parsed }
+    }
+
     /** 顶部可选数据库类型。当前只有 redis；接入新类型时在此登记即可联动 UI。 */
     const DB_TYPE_OPTIONS = [
       { value: 'redis', label: 'Redis' },
@@ -768,11 +784,9 @@ window.__ModuleLoader__.load({
         for (const key of ['id', 'name', 'type', 'group', ...CONNECTION_FIELDS.map((f) => f.key), 'tls', 'readOnly', 'blockedCommands', 'allowedCommands']) {
           if (!(key in drafts)) continue
           let value = drafts[key]
-          if (CONNECTION_FIELDS.some((f) => f.key === key)) {
-            const parsed = Number(value)
-            if (!Number.isFinite(parsed)) { notify('error', `「${key}」必须是数字`); return undefined }
-            value = parsed
-          }
+          const coerced = coerceConnectionField(key, value, CONNECTION_FIELDS, notify)
+          if (!coerced.ok) return undefined
+          value = coerced.value
           if (key === 'blockedCommands' || key === 'allowedCommands') value = parseList(value)
           result[key] = value
         }
@@ -1440,12 +1454,32 @@ window.__ModuleLoader__.load({
 
           : tab === 'connections'
             ? h('div', null,
-                h('div', { style: { ...style.row, display: 'flex', alignItems: 'center', gap: 8 } },
-                  h('label', { style: { ...style.label, marginBottom: 0, flex: 1 } }, '启用 Redis 能力'),
-                  h('input', { type: 'checkbox', checked: state.enabled, disabled: !state.writable,
-                    onChange: (e) => void toggleEnabled(e.target.checked) }),
+                h('div', { style: { ...style.row, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+                  h('label', {
+                    style: {
+                      display: 'inline-flex', alignItems: 'center', gap: 8,
+                      fontSize: 13, fontWeight: 600, color: theme.text,
+                      cursor: state.writable ? 'pointer' : 'not-allowed',
+                    },
+                  },
+                    h('input', {
+                      type: 'checkbox', checked: state.enabled, disabled: !state.writable,
+                      style: { width: 16, height: 16, margin: 0, cursor: 'inherit', accentColor: theme.primary },
+                      onChange: (e) => void toggleEnabled(e.target.checked),
+                    }),
+                    '启用 Redis 能力',
+                  ),
+                  h('span', {
+                    style: {
+                      fontSize: 12, fontWeight: 600, padding: '2px 8px', borderRadius: 999,
+                      border: `1px solid ${theme.border}`,
+                      color: state.enabled ? theme.primary : theme.textSecondary,
+                      background: state.enabled ? theme.card : 'transparent',
+                    },
+                  }, state.enabled ? '已启用' : '已关闭'),
                 ),
-                h('p', { style: style.hint }, '关闭时不会建立任何连接。'),
+                h('p', { style: style.hint },
+                  state.enabled ? '已启用：可以建立连接并浏览数据。' : '当前已关闭，不会建立任何连接；勾选上方开关即可启用。'),
                 h('div', { style: { display: 'flex', gap: 14, alignItems: 'flex-start' } },
                   /* 左：目录树（任意层级） */
                   h('div', { style: { flex: '0 0 240px', maxWidth: 240, borderRight: `1px solid ${theme.border}`, paddingRight: 10 } },
@@ -2433,6 +2467,8 @@ window.__ModuleLoader__.load({
     exports.findFolderNode = findFolderNode
     exports.connectionLabel = connectionLabel
     exports.formatValue = formatValue
+    exports.coerceConnectionField = coerceConnectionField
+    exports.CONNECTION_FIELDS = CONNECTION_FIELDS
     exports.checkSyntax = checkSyntax
     exports.suggestCommands = suggestCommands
     return module.exports

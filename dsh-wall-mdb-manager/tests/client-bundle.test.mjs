@@ -453,3 +453,30 @@ test('Hook 依赖里的 effectiveActiveId 必须在其声明之后（防 TDZ 崩
   assert.ok(confirmEffect > decl, '待确认删除的 effect 必须在 effectiveActiveId 声明之后')
   assert.ok(infoEffect > decl, '服务器信息 effect 必须在 effectiveActiveId 声明之后')
 })
+
+test('连接字段转换：host/username 原样保留，只有 number 字段转数字', () => {
+  const { exports } = loadBundle()
+  const fields = exports.CONNECTION_FIELDS
+  const errors = []
+  const notify = (kind, text) => errors.push({ kind, text })
+  // 返回值来自 vm 沙箱，跨上下文的原型与宿主不同，deepStrictEqual 会误判；统一走 JSON 比较。
+  const coerce = (key, value) => JSON.parse(JSON.stringify(exports.coerceConnectionField(key, value, fields, notify)))
+
+  // 回归：IP / 主机名 / localhost / ACL 用户名都含点或字母，绝不能被 Number() 吞掉。
+  assert.deepEqual(coerce('host', '192.194.222.136'), { ok: true, value: '192.194.222.136' })
+  assert.deepEqual(coerce('host', '127.0.0.1'), { ok: true, value: '127.0.0.1' })
+  assert.deepEqual(coerce('host', 'localhost'), { ok: true, value: 'localhost' })
+  assert.deepEqual(coerce('host', 'redis-prod.internal'), { ok: true, value: 'redis-prod.internal' })
+  assert.deepEqual(coerce('username', 'admin'), { ok: true, value: 'admin' })
+  assert.equal(errors.length, 0, '字符串字段不应产生「必须是数字」报错')
+
+  // 数字字段照旧转换。
+  assert.deepEqual(coerce('port', '6379'), { ok: true, value: 6379 })
+  assert.deepEqual(coerce('db', '10'), { ok: true, value: 10 })
+  assert.deepEqual(coerce('connectTimeout', '5000'), { ok: true, value: 5000 })
+  assert.deepEqual(coerce('maxRetriesPerRequest', '1'), { ok: true, value: 1 })
+
+  // 数字字段填非数字仍然拦截，且报错用中文 label。
+  assert.deepEqual(coerce('port', '6379x'), { ok: false })
+  assert.deepEqual(errors, [{ kind: 'error', text: '「端口」必须是数字' }])
+})

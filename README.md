@@ -9,7 +9,7 @@ DSH（DeepSeek Harness）插件 monorepo，统一管理与发布新开发的 DSH
 
 | 插件 | 版本 | 功能摘要 | 详细文档 |
 | --- | --- | --- | --- |
-| [dsh-wall-mdb-manager](./dsh-wall-mdb-manager) | 0.1.2 | 多连接 Redis 可视化客户端：键值浏览、命令工作台、连接管理与安全策略 | [README](./dsh-wall-mdb-manager/README.md) |
+| [dsh-wall-mdb-manager](./dsh-wall-mdb-manager) | 0.1.3 | 多连接 Redis 可视化客户端：键值浏览、命令工作台、连接管理与安全策略 | [README](./dsh-wall-mdb-manager/README.md) |
 
 ### dsh-wall-mdb-manager
 
