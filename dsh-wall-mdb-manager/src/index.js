@@ -21,6 +21,7 @@ import {
   normalizePageOptions,
   normalizePattern,
   scanBudgetFor,
+  scanReachedLimit,
 } from './key-browser.js'
 import { registerBridgeRoutes, BRIDGE_NAMESPACE } from './settings-bridge.js'
 import { CredentialStore } from './credential-store.js'
@@ -316,8 +317,8 @@ export async function apply(ctx, config) {
     const snapshot = makeSnapshot(source)
     const pattern = normalizePattern(options.pattern, snapshot.patternEscapeChars)
     const { cursor: startCursor, limit } = normalizePageOptions(options)
-    // 搜索模式（含通配符或非 * 的精确键名）必须能扫完整库，否则稀有键扫不到；
-    // 浏览模式 * 仍用小预算防误扫全库。预算由纯函数按模式决定，带硬上限兜底。
+    // 渐进扫描：无论浏览还是搜索，每次请求只扫一批（小预算）快速返回。
+    // 搜索模式由前端连续请求、累加进度，直到游标归零或触顶；浏览模式用户手动翻页。
     const budget = scanBudgetFor(pattern)
     const client = await ensureClient(conn)
     const page = await collectScanPage(
@@ -326,6 +327,15 @@ export async function apply(ctx, config) {
       { ...options, maxRounds: budget.maxRounds, maxScanned: budget.maxScanned },
     )
     const types = await collectKeyTypes(client, page.keys)
+
+    // 累计进度由前端跨批带回，服务端据此回显整轮总量与是否触顶。
+    const scannedTotal = Number(options.scannedTotal) || 0
+    const roundsTotal = Number(options.roundsTotal) || 0
+    const totals = {
+      scannedKeys: scannedTotal + page.scannedKeys,
+      rounds: roundsTotal + page.rounds,
+    }
+    const limitReached = page.hasMore && scanReachedLimit(totals, budget.limits)
 
     return {
       id: conn.id,
@@ -337,13 +347,18 @@ export async function apply(ctx, config) {
       limit,
       cursor: startCursor,
       nextCursor: page.nextCursor,
-      hasMore: page.hasMore,
-      // 扫描进度：前端据此提示「当前批次未匹配、继续扫描」与触顶收窄。
+      // 触顶时即使游标未归零也停止续扫，避免病态库无限请求。
+      hasMore: page.hasMore && !limitReached,
+      // 本批增量：供调试与「本批扫描量」提示。
       scannedKeys: page.scannedKeys,
       rounds: page.rounds,
       exhausted: page.exhausted,
+      // 整轮累计：前端据此显示进度并判断是否收窄。
+      totals,
+      limits: budget.limits,
+      limitReached,
       // 兼容旧前端字段：语义变为「这一页后面还有更多」，不再是「已截断丢弃」。
-      truncated: page.hasMore,
+      truncated: page.hasMore && !limitReached,
       collectedAt: Date.now(),
     }
   }

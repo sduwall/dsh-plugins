@@ -37,6 +37,12 @@ window.__ModuleLoader__.load({
     const MAX_STRING_BYTES = 512 * 1024
     // 键名匹配模式里默认按字面量转义的符号（Redis glob 的 [ ] 字符类 + 常见花括号）。
     const DEFAULT_ESCAPE_CHARS = '[]{}'
+    // 渐进扫描批间隔：纯前端节奏控制（服务端只回显进度，不消费此值）。
+    // 下限与默认均为 300ms ≈ 每秒 3~4 批：用户只能调慢、不能调快，防止填 0
+    // 造成紧密循环打爆生产 Redis；上限 2000ms 防止误填超大值让扫描慢到不可用。
+    const SCAN_INTERVAL_STORAGE_KEY = 'sduwall:dsh-wall-mdb-manager:scan-interval-config:v1'
+    const DEFAULT_SCAN_INTERVAL_MS = 300
+    const SCAN_INTERVAL_RANGE = { min: 300, max: 2000 }
     const DEFAULT_BLOCKED = [
       'FLUSHALL', 'FLUSHDB', 'SHUTDOWN', 'DEBUG', 'SCRIPT FLUSH', 'SCRIPT KILL',
       'CONFIG SET', 'CONFIG REWRITE', 'SLAVEOF', 'REPLICAOF', 'MIGRATE',
@@ -175,6 +181,38 @@ window.__ModuleLoader__.load({
       const parsed = Number(value)
       if (!Number.isFinite(parsed)) return fallback
       return Math.min(max, Math.max(min, Math.round(parsed)))
+    }
+
+    /**
+     * 归一化扫描间隔（毫秒）：脏值回落到默认 300ms，并夹在 [300, 2000] 区间。
+     * 下限等于默认值（最快 300ms）是生产保护——用户只能调慢不能调快，
+     * 杜绝把间隔填小让自动续扫退化成紧密循环、打爆 Redis。
+     */
+    function normalizeScanInterval(input) {
+      // 空值（null/undefined/空串/空白）回落到默认 300ms，而非被 Number() 当成 0。
+      if (input === undefined || input === null || String(input).trim() === '') {
+        return DEFAULT_SCAN_INTERVAL_MS
+      }
+      return clampInt(input, DEFAULT_SCAN_INTERVAL_MS, SCAN_INTERVAL_RANGE.min, SCAN_INTERVAL_RANGE.max)
+    }
+
+    /**
+     * 判定输入是否需要纠正：给保存流程用来提示用户「值非法，已改为 X」，
+     * 并把输入框草稿同步成实际生效值，避免界面仍显示被拒的非法值造成误解。
+     * - 空值：静默回落默认（用户清空输入框，不算非法）
+     * - 非数字 / 越界（<300 或 >2000）：非法，需提示
+     * - 范围内（含小数四舍五入）：合法
+     */
+    function scanIntervalOutcome(input) {
+      const value = normalizeScanInterval(input)
+      const text = String(input ?? '').trim()
+      if (text === '') return { value, invalid: false }
+      const parsed = Number(text)
+      if (!Number.isFinite(parsed)) return { value, invalid: true }
+      if (parsed < SCAN_INTERVAL_RANGE.min || parsed > SCAN_INTERVAL_RANGE.max) {
+        return { value, invalid: true }
+      }
+      return { value, invalid: false }
     }
 
     function normalizeHistoryConfig(input) {
@@ -922,6 +960,9 @@ window.__ModuleLoader__.load({
       // 命令历史：localStorage 持久化，按命令聚合；配置可由页面调整（不落插件配置）。
       const [historyConfig, setHistoryConfig] = react.useState(DEFAULT_HISTORY_CONFIG)
       const [historyDraft, setHistoryDraft] = react.useState(DEFAULT_HISTORY_CONFIG)
+      // 渐进扫描批间隔：localStorage 偏好，默认 300ms，带下限保护（不落插件配置）。
+      // 编辑草稿在 KeyBrowser 内部维护，这里只保存已生效的值。
+      const [scanIntervalConfig, setScanIntervalConfig] = react.useState(DEFAULT_SCAN_INTERVAL_MS)
       const [expandedCommand, setExpandedCommand] = react.useState('')
       const [expandedRun, setExpandedRun] = react.useState(-1)
       const [confirmClearHistory, setConfirmClearHistory] = react.useState(false)
@@ -983,6 +1024,9 @@ window.__ModuleLoader__.load({
         const restored = normalizeHistoryConfig(readHistoryStorage(storage, HISTORY_CONFIG_KEY, DEFAULT_HISTORY_CONFIG))
         setHistoryConfig(restored)
         setHistoryDraft(restored)
+        const restoredInterval = normalizeScanInterval(
+          readHistoryStorage(storage, SCAN_INTERVAL_STORAGE_KEY, DEFAULT_SCAN_INTERVAL_MS))
+        setScanIntervalConfig(restoredInterval)
         const stored = readHistoryStorage(storage, HISTORY_STORAGE_KEY, [])
         setHistory((Array.isArray(stored) ? stored : []).slice(0, restored.limit))
       }, [])
@@ -1369,6 +1413,22 @@ window.__ModuleLoader__.load({
         notify('success', `历史设置已保存：保留 ${next.limit} 条`)
       }
 
+      const saveScanInterval = (value) => {
+        const { value: next, invalid } = scanIntervalOutcome(value)
+        if (!writeHistoryStorage(window?.localStorage, SCAN_INTERVAL_STORAGE_KEY, next)) {
+          notify('error', '本地存储不可用，扫描间隔未保存')
+          return undefined
+        }
+        setScanIntervalConfig(next)
+        if (invalid) {
+          // 非法输入（负数/0/超范围/非数字）：明确告知已纠正，并把输入框同步为实际值。
+          notify('warn', `输入值「${String(value ?? '').trim()}」非法，已设为默认值 ${next} 毫秒/批`)
+        } else {
+          notify('success', `扫描间隔已保存：${next} 毫秒/批`)
+        }
+        return next
+      }
+
       const deleteHistoryCommand = (command) => {
         setHistory(persistHistory(removeHistoryEntry(history, { command })))
         if (expandedCommand === command) { setExpandedCommand(''); setExpandedRun(-1) }
@@ -1751,6 +1811,8 @@ window.__ModuleLoader__.load({
             makeWritable: makeConnectionWritable,
             escapeChars: state.escapeChars ?? DEFAULT_ESCAPE_CHARS,
             onSaveEscapeChars: saveEscapeChars,
+            scanInterval: scanIntervalConfig,
+            onSaveScanInterval: saveScanInterval,
           })),
         tab === 'workbench'
           ? h('div', null,
@@ -2279,10 +2341,25 @@ window.__ModuleLoader__.load({
       // 转义符号：来自插件配置，编辑后由父组件走 /mutate 持久化，全局生效。
       const [escapeDraft, setEscapeDraft] = react.useState(props.escapeChars ?? DEFAULT_ESCAPE_CHARS)
       const [savingEscape, setSavingEscape] = react.useState(false)
+      // 扫描间隔：来自浏览器本地偏好，改的是前端自动续扫的批间隔。
+      const [scanIntervalDraft, setScanIntervalDraft] = react.useState(
+        normalizeScanInterval(props.scanInterval))
+      const [savingInterval, setSavingInterval] = react.useState(false)
       const [keys, setKeys] = react.useState([])
       const [tree, setTree] = react.useState([])
       const [meta, setMeta] = react.useState({})
       const [keysLoading, setKeysLoading] = react.useState(false)
+      // 渐进扫描：'idle' 未开始 / 'scanning' 自动续扫中 / 'stopped' 用户停止 / 'limited' 触顶收窄。
+      const [scanStatus, setScanStatus] = react.useState('idle')
+      const [scanTotals, setScanTotals] = react.useState({ scannedKeys: 0, rounds: 0 })
+      // 停止标志用 ref：在异步批与批之间即时生效，不受 setState 异步与闭包影响。
+      const scanStopRef = react.useRef(false)
+      const scanTotalsRef = react.useRef({ scannedKeys: 0, rounds: 0 })
+      const loadKeysRef = react.useRef(null)
+      // 批间隔用 ref 读取：续扫递归通过 loadKeysRef 调用最新闭包，但 loadKeys 的
+      // deps 不含间隔值，故用 ref 保证改间隔后续扫立即生效、无需重建回调。
+      const scanIntervalRef = react.useRef(normalizeScanInterval(props.scanInterval))
+      scanIntervalRef.current = normalizeScanInterval(props.scanInterval)
       // SCAN 游标是不透明字符串，不能当数字偏移。保留访问栈以支持「上一页」。
       const [pageCursor, setPageCursor] = react.useState('0')
       const [cursorStack, setCursorStack] = react.useState([])
@@ -2318,6 +2395,10 @@ window.__ModuleLoader__.load({
         setEscapeDraft(props.escapeChars ?? DEFAULT_ESCAPE_CHARS)
       }, [props.escapeChars])
 
+      react.useEffect(() => {
+        setScanIntervalDraft(normalizeScanInterval(props.scanInterval))
+      }, [props.scanInterval])
+
       const applyEscapeChars = async () => {
         if (typeof props.onSaveEscapeChars !== 'function') return
         setSavingEscape(true)
@@ -2325,6 +2406,17 @@ window.__ModuleLoader__.load({
         setSavingEscape(false)
         // 保存成功后按新符号重扫一次，立即能看到效果。
         if (ok) reloadKeys(pattern)
+      }
+
+      const applyScanInterval = async () => {
+        if (typeof props.onSaveScanInterval !== 'function') return
+        setSavingInterval(true)
+        const saved = await props.onSaveScanInterval(scanIntervalDraft)
+        setSavingInterval(false)
+        // 非法输入会被父组件纠正为合法值：把输入框同步为实际生效值，
+        // 否则界面仍显示被拒的非法值（如 -400），用户会误以为它生效了。
+        if (saved !== undefined) setScanIntervalDraft(saved)
+        // 间隔只影响后续续扫节奏，无需重扫当前结果。
       }
 
       const startResize = (event) => {
@@ -2362,16 +2454,29 @@ window.__ModuleLoader__.load({
           ? '连接为只读模式：请到「连接管理」→ 编辑该连接 → 取消勾选「只读模式」并保存。'
           : ''
 
-      const loadKeys = react.useCallback(async (nextPattern, nextCursor = '0', append = false) => {
+      /**
+       * 取一批键。search 模式会在成功后自动续扫下一批（见末尾 autoContinue），
+       * browse 模式只取当前一批、由用户点翻页按钮推进。
+       * @param append 是否累加到已有结果（自动续扫/加载更多为 true）
+       * @param autoContinue 搜索模式下是否继续自动扫下一批
+       */
+      const loadKeys = react.useCallback(async (nextPattern, nextCursor = '0', append = false, autoContinue = false) => {
         if (!connectionId) return
         setKeysLoading(true)
+        const carry = scanTotalsRef.current
         const response = await callBridge('/key-browser/keys', {
           connectionId, pattern: nextPattern || '*', limit: 200, cursor: nextCursor,
+          scannedTotal: carry.scannedKeys, roundsTotal: carry.rounds,
         })
         setKeysLoading(false)
-        if (!response.ok) { notify('error', response.message ?? '读取键列表失败'); return }
-        const pageKeys = response.value?.keys ?? []
-        const pageTree = response.value?.tree ?? []
+        if (!response.ok) {
+          notify('error', response.message ?? '读取键列表失败')
+          setScanStatus('idle')
+          return
+        }
+        const value = response.value ?? {}
+        const pageKeys = value.keys ?? []
+        const pageTree = value.tree ?? []
         if (append) {
           // 累加模式：保留已加载的键，逐步展示后面的页；键树同步归并、去重。
           setKeys((prev) => {
@@ -2383,16 +2488,69 @@ window.__ModuleLoader__.load({
           setKeys(pageKeys)
           setTree(pageTree)
         }
-        setMeta(response.value ?? {})
+        setMeta(value)
         setPageCursor(nextCursor)
-        setHasMore(response.value?.hasMore === true)
-      }, [connectionId, notify])
 
-      /** 换模式或刷新：回到第一页并清空历史游标。 */
+        // 服务端回显整轮累计（含前面批）；前端也用本地 ref 兜底，兼容旧服务端。
+        const totals = value.totals ?? {
+          scannedKeys: carry.scannedKeys + (value.scannedKeys ?? 0),
+          rounds: carry.rounds + (value.rounds ?? 0),
+        }
+        scanTotalsRef.current = totals
+        setScanTotals(totals)
+
+        const more = value.hasMore === true
+        setHasMore(more)
+        const isSearch = value.mode === 'search'
+
+        // 触顶：服务端 limitReached 优先，旧服务端用 exhausted 兜底。
+        if (value.limitReached === true || (isSearch && more && value.exhausted === true && value.totals === undefined)) {
+          setScanStatus('limited')
+          return
+        }
+        // 搜索模式自动续扫：未停止且还有数据时，用服务端返回的游标继续取下一批。
+        // 批间隔由页面配置（最快/默认 300ms，只能调慢）：让出渲染与用户输入机会，
+        // 也避免 fetch 紧密循环瞬间打出上千请求打爆生产 Redis。改间隔立即生效。
+        if (autoContinue && isSearch && more && !scanStopRef.current) {
+          const next = value.nextCursor
+          if (next && next !== nextCursor) {
+            setScanStatus('scanning')
+            window.setTimeout(() => {
+              if (!scanStopRef.current) void loadKeysRef.current(nextPattern, next, true, true)
+            }, scanIntervalRef.current)
+            return
+          }
+        }
+        setScanStatus(scanStopRef.current ? 'stopped' : 'idle')
+      }, [connectionId, notify])
+      loadKeysRef.current = loadKeys
+
+      /** 换模式或刷新：回到第一页、清空游标与累计，并对搜索模式启动自动续扫。 */
       const reloadKeys = react.useCallback((nextPattern) => {
+        scanStopRef.current = false
+        scanTotalsRef.current = { scannedKeys: 0, rounds: 0 }
+        setScanTotals({ scannedKeys: 0, rounds: 0 })
         setCursorStack([])
-        void loadKeys(nextPattern, '0')
+        // 搜索模式（非 * 且非空）自动续扫；浏览模式只取第一批。
+        const text = String(nextPattern ?? '').trim()
+        const auto = text !== '' && text !== '*'
+        void loadKeys(nextPattern, '0', false, auto)
       }, [loadKeys])
+
+      /** 用户点「停止扫描」：设置 ref，当前批返回后不再续扫。 */
+      const stopScan = () => {
+        scanStopRef.current = true
+        setScanStatus('stopped')
+      }
+
+      /** 用户点「继续扫描」：清除停止标志，从当前游标续扫。 */
+      const continueScan = () => {
+        if (!hasMore) return
+        const next = meta.nextCursor
+        if (!next || next === pageCursor) return
+        scanStopRef.current = false
+        void loadKeys(pattern, next, true, true)
+      }
 
       const goNextPage = () => {
         if (!hasMore || keysLoading) return
@@ -2438,7 +2596,10 @@ window.__ModuleLoader__.load({
         setWriteEnabled(false)
         setConfirmWriteEnable(false)
         setCursorStack([])
-        void loadKeys('*', '0')
+        scanStopRef.current = false
+        scanTotalsRef.current = { scannedKeys: 0, rounds: 0 }
+        setScanTotals({ scannedKeys: 0, rounds: 0 })
+        void loadKeys('*', '0', false, false)
       }, [connectionId, loadKeys])
 
       react.useEffect(() => {
@@ -2798,12 +2959,24 @@ window.__ModuleLoader__.load({
           }),
           smallButton('刷新键列表', () => reloadKeys(pattern), keysLoading),
           h('span', { style: { fontSize: 12, opacity: 0.7 } },
-            `第 ${cursorStack.length + 1} 页 · ${keys.length} 个键${hasMore ? ' · 还有更多' : ''}`
-            + (meta.scannedKeys !== undefined ? ` · 已扫描 ${meta.scannedKeys} 个键 / ${meta.rounds ?? 0} 轮` : '')),
-          smallButton('上一页', goPrevPage, keysLoading || cursorStack.length === 0),
-          smallButton('下一页', goNextPage, keysLoading || !hasMore),
-          smallButton('加载更多', loadMore, keysLoading || !hasMore, false,
-            '保留已显示的键，在后面追加下一页，逐步浏览更多结果'),
+            `${meta.mode === 'search' ? '搜索' : '浏览'} · ${keys.length} 个键`
+            + (scanTotals.scannedKeys > 0 ? ` · 累计扫描 ${scanTotals.scannedKeys} 个键 / ${scanTotals.rounds} 轮` : '')
+            + (meta.mode !== 'search' ? ` · 第 ${cursorStack.length + 1} 页` : '')
+            + (hasMore ? ' · 还有更多' : '')),
+          // 搜索模式：扫描中给「停止」，停止/触顶后若有更多则给「继续扫描」，均不暴露翻页按钮。
+          meta.mode === 'search'
+            ? (scanStatus === 'scanning'
+                ? smallButton('停止扫描', stopScan, false, false, '停止自动扫描，保留当前已找到的键')
+                : (hasMore
+                    ? smallButton(scanStatus === 'stopped' ? '继续扫描' : '加载更多', continueScan, keysLoading,
+                        false, '从当前游标继续扫描并累加结果')
+                    : null))
+            : h('span', { style: { display: 'flex', gap: 6 } },
+                smallButton('上一页', goPrevPage, keysLoading || cursorStack.length === 0),
+                smallButton('下一页', goNextPage, keysLoading || !hasMore),
+                smallButton('加载更多', loadMore, keysLoading || !hasMore, false,
+                  '保留已显示的键，在后面追加下一页，逐步浏览更多结果'),
+              ),
         ),
         // 转义符号配置：键名里含 [ ] { } 等符号时按字面量匹配，而非 glob 语法。
         // 留空表示不转义任何符号；保存后对当前模式立即重扫。
@@ -2822,6 +2995,27 @@ window.__ModuleLoader__.load({
           smallButton('保存符号', () => void applyEscapeChars(), savingEscape),
           h('span', { style: { fontSize: 12, opacity: 0.7 } },
             '默认 []{}；键名含这些符号却搜不到时，把符号加进来再保存'),
+        ),
+        // 扫描间隔配置：纯前端偏好，控制自动续扫的批间隔；最快/默认 300ms，只能调慢。
+        // 间隔越大对生产 Redis 越温和，但找全键越慢；保存后作用于后续批次。
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+          h('label', { style: { ...style.label, marginBottom: 0, flexShrink: 0 },
+            title: '自动扫描时每批之间的等待毫秒数。间隔越大对 Redis 压力越小，但找全键越慢。' },
+            '扫描间隔(毫秒)'),
+          h('input', {
+            type: 'number',
+            min: SCAN_INTERVAL_RANGE.min,
+            max: SCAN_INTERVAL_RANGE.max,
+            step: 50,
+            style: { ...style.mono, flex: '0 1 96px', width: 'auto' },
+            value: scanIntervalDraft,
+            onChange: (e) => setScanIntervalDraft(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') void applyScanInterval() },
+          }),
+          smallButton('保存间隔', () => void applyScanInterval(), savingInterval),
+          h('span', { style: { fontSize: 12, opacity: 0.7 } },
+            `最快/默认 ${DEFAULT_SCAN_INTERVAL_MS}ms，范围 ${SCAN_INTERVAL_RANGE.min}–${SCAN_INTERVAL_RANGE.max}ms（只能调慢）；`
+            + '间隔越大 Redis 压力越小但找全键越慢，下限保护生产库；保存在本浏览器'),
         ),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
           h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' } },
@@ -2873,19 +3067,40 @@ window.__ModuleLoader__.load({
               border: `1px solid ${theme.border}`, borderRadius: theme.radius,
             },
           },
-            keysLoading ? h('p', { style: style.hint }, '正在扫描键…')
+            keysLoading && tree.length === 0 ? h('p', { style: style.hint }, '正在扫描键…')
               : tree.length === 0
                 ? h('div', { style: { padding: 12 } },
                     h('p', { style: { ...style.hint, margin: 0 } },
-                      hasMore
-                        ? '本批次未匹配到键，但后面还有数据。请点上方「加载更多」继续扫描。'
-                        : '没有匹配的键，可调整模式后刷新。'),
-                    meta.exhausted
-                      ? h('p', { style: { ...style.hint, color: '#eaa', margin: '6px 0 0' } },
-                          `已扫描 ${meta.scannedKeys ?? 0} 个键（${meta.rounds ?? 0} 轮）仍未找到，且达到扫描上限。请收窄匹配模式再试。`)
+                      scanStatus === 'scanning'
+                        ? `正在扫描键…（已累计扫描 ${scanTotals.scannedKeys} 个键 / ${scanTotals.rounds} 轮）`
+                        : scanStatus === 'stopped'
+                          ? `已停止扫描（已扫描 ${scanTotals.scannedKeys} 个键）。点上方「继续扫描」接着找。`
+                          : scanStatus === 'limited'
+                            ? ''
+                            : hasMore
+                              ? '本批次未匹配到键，但后面还有数据。点上方「加载更多」继续。'
+                              : (scanTotals.scannedKeys > 0
+                                  ? `扫描完成，累计扫描 ${scanTotals.scannedKeys} 个键（${scanTotals.rounds} 轮），没有匹配的键。可调整模式后刷新。`
+                                  : '没有匹配的键，可调整模式后刷新。')),
+                    scanStatus === 'limited'
+                      ? h('p', { style: { ...style.hint, color: '#eaa', margin: 0 } },
+                          `已累计扫描 ${scanTotals.scannedKeys} 个键（${scanTotals.rounds} 轮）仍未找到，且达到扫描上限。请收窄匹配模式再试。`)
                       : null,
                   )
-                : tree.map((node) => renderNode(node, 0)),
+                : h('div', {},
+                    scanStatus === 'scanning'
+                      ? h('p', { style: { ...style.hint, margin: '0 0 6px' } },
+                          `正在继续扫描…（已累计 ${scanTotals.scannedKeys} 个键 / ${scanTotals.rounds} 轮）`)
+                      : scanStatus === 'stopped'
+                        ? h('p', { style: { ...style.hint, margin: '0 0 6px' } },
+                            `已停止扫描，当前为已找到的键。点上方「继续扫描」接着找。`)
+                        : null,
+                    scanStatus === 'limited'
+                      ? h('p', { style: { ...style.hint, color: '#eaa', margin: '0 0 6px' } },
+                          `已达扫描上限（${scanTotals.scannedKeys} 个键 / ${scanTotals.rounds} 轮）仍未找全，请收窄匹配模式。`)
+                      : null,
+                    tree.map((node) => renderNode(node, 0)),
+                  ),
           ),
           h('div', {
             role: 'separator',
@@ -3105,6 +3320,11 @@ window.__ModuleLoader__.load({
     exports.suggestCommands = suggestCommands
     exports.HISTORY_STORAGE_KEY = HISTORY_STORAGE_KEY
     exports.HISTORY_CONFIG_KEY = HISTORY_CONFIG_KEY
+    exports.SCAN_INTERVAL_STORAGE_KEY = SCAN_INTERVAL_STORAGE_KEY
+    exports.DEFAULT_SCAN_INTERVAL_MS = DEFAULT_SCAN_INTERVAL_MS
+    exports.SCAN_INTERVAL_RANGE = SCAN_INTERVAL_RANGE
+    exports.normalizeScanInterval = normalizeScanInterval
+    exports.scanIntervalOutcome = scanIntervalOutcome
     exports.DEFAULT_HISTORY_CONFIG = DEFAULT_HISTORY_CONFIG
     exports.normalizeHistoryConfig = normalizeHistoryConfig
     exports.utf8ByteLength = utf8ByteLength

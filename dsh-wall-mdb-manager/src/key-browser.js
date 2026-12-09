@@ -16,13 +16,21 @@ export const DEFAULT_ESCAPE_CHARS = '[]{}'
 /** 键值浏览翻页时每页默认条数，避免一次扫描返回过多键。 */
 export const DEFAULT_PAGE_SIZE = 200
 /**
- * 搜索模式（pattern 含通配符，或非 `*` 的精确键名）的 SCAN 轮次预算。
- * 浏览模式 `*` 仍用 25 轮小预算防止误扫全库；搜索必须能扫到游标归零，
- * 否则 `*max*` 这类稀有键在 25 轮内必然扫不到。5000 轮 × COUNT 200 ≈
- * 100 万键的生产库足以扫完一轮，超过则视为命中上限并提示用户收窄模式。
+ * 渐进扫描：搜索模式（pattern 含通配符，或非 `*` 的精确键名）不再一次请求扫到底，
+ * 而是每批只扫一小段就返回，前端边显示边自动续扫，直到游标归零或用户点停止。
+ * 这样单次请求始终很快、界面不卡死，且用户能随时中断。
+ *
+ * SEARCH_CHUNK_ROUNDS / SEARCH_CHUNK_MAX_KEYS 是「每批」预算，保证单批耗时可控；
+ * SEARCH_SCAN_MAX_ROUNDS / SEARCH_SCAN_MAX_KEYS 是「整轮搜索累计」硬上限，由前端
+ * 跨批累加判断，防止病态库游标永不归零时无限续扫。触顶提示用户收窄匹配模式。
  */
+/** 搜索模式每批最多 SCAN 轮数（约 25 轮 × COUNT 200 ≈ 5000 键），单批快速返回。 */
+export const SEARCH_CHUNK_ROUNDS = 25
+/** 搜索模式每批累计扫描键数上限，防止单批 COUNT 偏大时耗时过长。 */
+export const SEARCH_CHUNK_MAX_KEYS = 5000
+/** 整轮搜索累计 SCAN 轮数硬上限（跨批，由前端累加判断）。 */
 export const SEARCH_SCAN_MAX_ROUNDS = 5000
-/** 单次搜索累计扫描键数硬上限，防止超大库 + 小 COUNT 导致轮次耗尽前耗时过长。 */
+/** 整轮搜索累计扫描键数硬上限（跨批，由前端累加判断）。 */
 export const SEARCH_SCAN_MAX_KEYS = 2_000_000
 export const MAX_HASH_FIELDS = 500
 export const MAX_LIST_ITEMS = 300
@@ -100,19 +108,46 @@ export function normalizePageOptions(options = {}) {
 /**
  * 判定匹配模式属于「浏览」还是「搜索」，据此选择 SCAN 预算。
  *
- * - 空 / `*` → 浏览：用小预算（每页 25 轮左右），避免误点刷新把大库扫一遍；
- * - 其它（含 `*`/`?` 通配，或精确键名）→ 搜索：用大预算，必须能扫到游标归零，
- *   否则 `*max*` 这类稀有键在 25 轮内几乎必然扫不到，用户会误以为键不存在。
+ * - 空 / `*` → 浏览：用小预算（每页 25 轮左右），一次一批，用户手动翻页；
+ * - 其它（含 `*`/`?` 通配，或精确键名）→ 搜索：每批也用小预算快速返回，
+ *   由前端连续请求、累加结果、显示累计进度并可中断，直到游标归零或触顶。
+ *   这样既有原生 SCAN 的低延迟，又能找到排在大库后段的稀有键。
  *
  * 注意：这里收到的是已经 normalizePattern 转义后的 pattern（如 `\[artifact\]*`），
  * 反斜杠转义不影响通配符判定——`*` `?` 仍按通配符处理。
+ *
+ * @returns mode 模式；maxRounds/maxScanned 是「每批」预算；limits 是整轮累计上限。
  */
 export function scanBudgetFor(pattern) {
   const text = String(pattern ?? '').trim()
   if (text === '' || text === '*') {
-    return { mode: 'browse', maxRounds: undefined, maxScanned: undefined }
+    return {
+      mode: 'browse',
+      maxRounds: undefined,
+      maxScanned: undefined,
+      limits: { maxRounds: SEARCH_SCAN_MAX_ROUNDS, maxScanned: SEARCH_SCAN_MAX_KEYS },
+    }
   }
-  return { mode: 'search', maxRounds: SEARCH_SCAN_MAX_ROUNDS, maxScanned: SEARCH_SCAN_MAX_KEYS }
+  return {
+    mode: 'search',
+    maxRounds: SEARCH_CHUNK_ROUNDS,
+    maxScanned: SEARCH_CHUNK_MAX_KEYS,
+    limits: { maxRounds: SEARCH_SCAN_MAX_ROUNDS, maxScanned: SEARCH_SCAN_MAX_KEYS },
+  }
+}
+
+/**
+ * 判断整轮搜索累计进度是否触到硬上限。
+ * 纯函数，供服务端回显与前端本地判断共用；任一项达到或超过上限即为触顶。
+ */
+export function scanReachedLimit(totals = {}, limits = {}) {
+  const scanned = Number(totals.scannedKeys)
+  const rounds = Number(totals.rounds)
+  const maxScanned = Number(limits.maxScanned)
+  const maxRounds = Number(limits.maxRounds)
+  if (Number.isFinite(maxScanned) && maxScanned > 0 && Number.isFinite(scanned) && scanned >= maxScanned) return true
+  if (Number.isFinite(maxRounds) && maxRounds > 0 && Number.isFinite(rounds) && rounds >= maxRounds) return true
+  return false
 }
 
 /**
@@ -122,9 +157,10 @@ export function scanBudgetFor(pattern) {
  * 批内剩下的键会因游标已推进而永久丢失。因此这里整批处理每一批，
  * 直到收够 limit、游标归零或触及预算上限；返回下一页游标、hasMore 与扫描进度。
  *
- * 预算：options.maxRounds / options.maxScanned 可由服务端按「搜索/浏览」传入；
- * 未传时沿用浏览模式的小预算（每页 25 轮左右）。搜索模式必须传大预算，
- * 才能在一页内扫到稀有键，同时用硬上限兜底防止超大库扫不完卡死。
+ * 预算：options.maxRounds / options.maxScanned 可由服务端传入（每批预算）；
+ * 未传时沿用浏览模式的小预算（每页 25 轮左右）。渐进扫描由前端连续请求
+ * 多批并累加进度，单批只求快速返回，因此这里统一用每批小预算；整轮累计
+ * 上限由前端用 scanReachedLimit 跨批判断。
  *
  * @param scanPage 形如 async (cursor, count) => [nextCursor, keys[]]
  * @returns { keys, nextCursor, hasMore, scannedKeys, rounds, exhausted }

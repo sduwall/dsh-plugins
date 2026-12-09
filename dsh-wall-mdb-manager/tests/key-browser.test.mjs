@@ -11,6 +11,9 @@ import {
   collectScanPage,
   groupKeys,
   scanBudgetFor,
+  scanReachedLimit,
+  SEARCH_CHUNK_ROUNDS,
+  SEARCH_CHUNK_MAX_KEYS,
   SEARCH_SCAN_MAX_ROUNDS,
   SEARCH_SCAN_MAX_KEYS,
   normalizeEscapeChars,
@@ -246,24 +249,38 @@ test('validateCommandParts 不拆分独立参数里的空格与换行', () => {
   assert.equal(validateCommandParts('SETT', ['k', 'v']).ok, false)
 })
 
-test('scanBudgetFor 区分浏览与搜索：纯 * 小预算，搜索/精确键名大预算', () => {
+test('scanBudgetFor 区分浏览与搜索：两者都用小批预算，附整轮累计上限', () => {
   const browse = scanBudgetFor('*')
   assert.equal(browse.mode, 'browse')
   assert.equal(browse.maxRounds, undefined, '浏览模式用小默认预算')
   assert.equal(browse.maxScanned, undefined)
+  assert.deepEqual(browse.limits, { maxRounds: SEARCH_SCAN_MAX_ROUNDS, maxScanned: SEARCH_SCAN_MAX_KEYS })
 
   for (const p of ['*max*', 'artifact:*', 'user:?', 'app:key']) {
     const s = scanBudgetFor(p)
     assert.equal(s.mode, 'search', `${p} 应判为搜索`)
-    assert.equal(s.maxRounds, SEARCH_SCAN_MAX_ROUNDS)
-    assert.equal(s.maxScanned, SEARCH_SCAN_MAX_KEYS)
+    // 搜索每批用小预算快速返回，不再一次扫到底；上限通过 limits 交给前端累计判断。
+    assert.equal(s.maxRounds, SEARCH_CHUNK_ROUNDS)
+    assert.equal(s.maxScanned, SEARCH_CHUNK_MAX_KEYS)
+    assert.deepEqual(s.limits, { maxRounds: SEARCH_SCAN_MAX_ROUNDS, maxScanned: SEARCH_SCAN_MAX_KEYS })
   }
   // 转义后的字面方括号不影响通配符判定
   assert.equal(scanBudgetFor('\\[artifact\\]*').mode, 'search')
   assert.equal(scanBudgetFor('').mode, 'browse')
 })
 
-test('collectScanPage 搜索预算下能扫到稀有键，浏览预算下扫不到（回归 bug）', async () => {
+test('scanReachedLimit 按累计扫描量/轮数判断触顶', () => {
+  const limits = { maxRounds: 100, maxScanned: 1000 }
+  assert.equal(scanReachedLimit({ scannedKeys: 999, rounds: 99 }, limits), false)
+  assert.equal(scanReachedLimit({ scannedKeys: 1000, rounds: 99 }, limits), true, '扫描键数触顶')
+  assert.equal(scanReachedLimit({ scannedKeys: 500, rounds: 100 }, limits), true, '轮数触顶')
+  assert.equal(scanReachedLimit({ scannedKeys: 10, rounds: 2 }, limits), false)
+  // 非法/未配置的上限不误判
+  assert.equal(scanReachedLimit({ scannedKeys: 5000, rounds: 5000 }, {}), false)
+  assert.equal(scanReachedLimit({ scannedKeys: NaN, rounds: NaN }, limits), false)
+})
+
+test('collectScanPage 渐进跨批能扫到稀有键，浏览单批扫不到（回归 bug）', async () => {
   // 模拟生产大库：稀有键在第 40 轮才出现，游标第 60 轮归零。
   const RARE_AT = 40
   const TOTAL = 60
@@ -279,17 +296,27 @@ test('collectScanPage 搜索预算下能扫到稀有键，浏览预算下扫不�
   assert.equal(browsePage.hasMore, true)
   assert.equal(browsePage.rounds, 25)
 
-  // 搜索模式预算：扫到游标归零，命中稀有键，一次就出
+  // 渐进搜索：每批按小预算返回，前端带累计值连续请求，跨批累加后命中稀有键。
   const budget = scanBudgetFor('*max*')
-  const searchPage = await collectScanPage(scanPage, {
-    cursor: '0', limit: 200, count: 200,
-    maxRounds: budget.maxRounds, maxScanned: budget.maxScanned,
-  })
-  assert.deepEqual(searchPage.keys, ['app:max:config'])
-  assert.equal(searchPage.hasMore, false, '扫到游标归零，没有下一页')
-  assert.equal(searchPage.rounds, TOTAL)
-  assert.equal(searchPage.exhausted, false)
-  assert.equal(searchPage.scannedKeys, 1, 'mock 只在第 40 轮返回 1 个键，其余轮为空')
+  const opts = { limit: 200, count: 200, maxRounds: budget.maxRounds, maxScanned: budget.maxScanned }
+  let cursor = '0'
+  const allKeys = []
+  const totals = { scannedKeys: 0, rounds: 0 }
+  let batches = 0
+  do {
+    const page = await collectScanPage(scanPage, { ...opts, cursor })
+    allKeys.push(...page.keys)
+    totals.scannedKeys += page.scannedKeys
+    totals.rounds += page.rounds
+    cursor = page.nextCursor
+    batches += 1
+    assert.equal(scanReachedLimit(totals, budget.limits), false, '累计远未触顶')
+  } while (cursor !== '0' && batches < 100)
+
+  assert.ok(batches >= 2, '稀有键在后段，必然分批才扫到')
+  assert.deepEqual(allKeys, ['app:max:config'])
+  assert.equal(cursor, '0', '最终扫到游标归零')
+  assert.equal(totals.rounds, TOTAL)
 })
 
 test('collectScanPage 触到硬上限时收手并标记 exhausted，防止大库卡死', async () => {

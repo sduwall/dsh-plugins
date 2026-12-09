@@ -754,11 +754,83 @@ test('isExactCommand 区分「已敲完整命令」与「只敲了前缀」', ()
   assert.equal(exports.isExactCommand('GET', []), false, '目录为空时不算精确匹配')
 })
 
-test('键浏览空结果时提示继续扫描，触顶时提示收窄模式，并展示扫描进度', () => {
+test('键浏览渐进扫描：停止/继续按钮、累计进度、触顶收窄提示', () => {
   const source = fs.readFileSync(CLIENT_BUNDLE, 'utf8')
+  // 停止/继续控制与扫描状态
+  assert.match(source, /停止扫描/)
+  assert.match(source, /继续扫描/)
+  assert.match(source, /scanStopRef/)
+  assert.match(source, /autoContinue/)
+  assert.match(source, /scanStatus/)
+  // 跨批累计进度由服务端回显 totals，前端本地 ref 兜底
+  assert.match(source, /scannedTotal: carry\.scannedKeys/)
+  assert.match(source, /value\.totals/)
+  assert.match(source, /累计扫描 \$\{scanTotals\.scannedKeys\} 个键/)
+  // 触顶收窄
+  assert.match(source, /value\.limitReached/)
+  assert.match(source, /达到扫描上限。请收窄匹配模式再试/)
+  // 浏览模式仍保留手动翻页
   assert.match(source, /本批次未匹配到键，但后面还有数据/)
-  assert.match(source, /请点上方「加载更多」继续扫描/)
-  assert.match(source, /且达到扫描上限。请收窄匹配模式再试/)
-  assert.match(source, /已扫描 \$\{meta\.scannedKeys\} 个键/)
-  assert.match(source, /meta\.exhausted/)
+})
+
+test('扫描间隔归一化：默认/下限 300ms、脏值回落、只能调慢（300–2000ms）', () => {
+  const { exports } = loadBundle()
+  assert.equal(exports.DEFAULT_SCAN_INTERVAL_MS, 300)
+  // 下限等于默认值：用户只能调慢、不能调快，更强生产保护
+  assert.deepEqual(JSON.parse(JSON.stringify(exports.SCAN_INTERVAL_RANGE)), { min: 300, max: 2000 })
+  assert.equal(exports.normalizeScanInterval(undefined), 300)
+  assert.equal(exports.normalizeScanInterval(null), 300)
+  assert.equal(exports.normalizeScanInterval('abc'), 300, '脏值回落到默认')
+  assert.equal(exports.normalizeScanInterval(''), 300)
+  assert.equal(exports.normalizeScanInterval('500'), 500, '范围内的字符串数字可解析')
+  assert.equal(exports.normalizeScanInterval(500.6), 501, '范围内四舍五入')
+  // 生产保护：低于 300 的值（含 0/负数）全部夹到下限 300，杜绝紧密循环打爆 Redis
+  assert.equal(exports.normalizeScanInterval(0), 300)
+  assert.equal(exports.normalizeScanInterval(-100), 300)
+  assert.equal(exports.normalizeScanInterval('1'), 300)
+  assert.equal(exports.normalizeScanInterval('120'), 300, '低于下限夹到 300，不能调快')
+  // 超大值夹到上限，避免误填导致扫描慢到不可用
+  assert.equal(exports.normalizeScanInterval(99999), 2000)
+})
+
+test('扫描间隔非法判定：负数/0/超范围/非数字需纠正，空值与范围内合法', () => {
+  const { exports } = loadBundle()
+  const outcome = (input) => JSON.parse(JSON.stringify(exports.scanIntervalOutcome(input)))
+  // 合法
+  assert.deepEqual(outcome('300'), { value: 300, invalid: false })
+  assert.deepEqual(outcome('500'), { value: 500, invalid: false })
+  assert.deepEqual(outcome('2000'), { value: 2000, invalid: false })
+  assert.deepEqual(outcome(''), { value: 300, invalid: false }, '空值静默回落默认')
+  // 非法：负数 / 0 / 低于下限 / 超上限 / 非数字 → invalid=true，value 为纠正后值
+  assert.deepEqual(outcome('-400'), { value: 300, invalid: true })
+  assert.deepEqual(outcome('-1'), { value: 300, invalid: true })
+  assert.deepEqual(outcome('0'), { value: 300, invalid: true })
+  assert.deepEqual(outcome('120'), { value: 300, invalid: true })
+  assert.deepEqual(outcome('9999'), { value: 2000, invalid: true })
+  assert.deepEqual(outcome('abc'), { value: 300, invalid: true })
+})
+
+test('扫描间隔配置：localStorage 持久化、续扫用配置值、UI 提示生产性能', () => {
+  const source = fs.readFileSync(CLIENT_BUNDLE, 'utf8')
+  // 存储键与默认常量
+  assert.match(source, /SCAN_INTERVAL_STORAGE_KEY = 'sduwall:dsh-wall-mdb-manager:scan-interval-config:v1'/)
+  // 保存走 localStorage，不落插件配置
+  assert.match(source, /writeHistoryStorage\(window\?\.localStorage, SCAN_INTERVAL_STORAGE_KEY, next\)/)
+  assert.match(source, /readHistoryStorage\(storage, SCAN_INTERVAL_STORAGE_KEY, DEFAULT_SCAN_INTERVAL_MS\)/)
+  // 自动续扫的批间隔用的是配置值（ref），而非硬编码 60ms
+  assert.match(source, /}, scanIntervalRef\.current\)/)
+  assert.doesNotMatch(source, /}, 60\)/)
+  assert.match(source, /scanIntervalRef\.current = normalizeScanInterval\(props\.scanInterval\)/)
+  // UI：设置项与生产性能提示
+  assert.match(source, /扫描间隔\(毫秒\)/)
+  assert.match(source, /保存间隔/)
+  assert.match(source, /最快\/默认 \$\{DEFAULT_SCAN_INTERVAL_MS\}ms，范围 \$\{SCAN_INTERVAL_RANGE\.min\}–\$\{SCAN_INTERVAL_RANGE\.max\}ms（只能调慢）/)
+  // 父组件把配置与保存函数传给 KeyBrowser
+  assert.match(source, /scanInterval: scanIntervalConfig/)
+  assert.match(source, /onSaveScanInterval: saveScanInterval/)
+  // 非法输入：warn 提示 + 输入框同步为实际生效值（避免显示被拒的非法值）
+  assert.match(source, /输入值「\$\{String\(value \?\? ''\)\.trim\(\)\}」非法，已设为默认值/)
+  assert.match(source, /notify\('warn'/)
+  assert.match(source, /if \(saved !== undefined\) setScanIntervalDraft\(saved\)/)
+  assert.match(source, /const \{ value: next, invalid \} = scanIntervalOutcome\(value\)/)
 })
