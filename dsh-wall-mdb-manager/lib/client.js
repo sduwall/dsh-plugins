@@ -2798,7 +2798,8 @@ window.__ModuleLoader__.load({
           }),
           smallButton('刷新键列表', () => reloadKeys(pattern), keysLoading),
           h('span', { style: { fontSize: 12, opacity: 0.7 } },
-            `第 ${cursorStack.length + 1} 页 · ${keys.length} 个键${hasMore ? ' · 还有更多' : ''}`),
+            `第 ${cursorStack.length + 1} 页 · ${keys.length} 个键${hasMore ? ' · 还有更多' : ''}`
+            + (meta.scannedKeys !== undefined ? ` · 已扫描 ${meta.scannedKeys} 个键 / ${meta.rounds ?? 0} 轮` : '')),
           smallButton('上一页', goPrevPage, keysLoading || cursorStack.length === 0),
           smallButton('下一页', goNextPage, keysLoading || !hasMore),
           smallButton('加载更多', loadMore, keysLoading || !hasMore, false,
@@ -2874,7 +2875,16 @@ window.__ModuleLoader__.load({
           },
             keysLoading ? h('p', { style: style.hint }, '正在扫描键…')
               : tree.length === 0
-                ? h('p', { style: style.hint }, '没有匹配的键，可调整模式后刷新。')
+                ? h('div', { style: { padding: 12 } },
+                    h('p', { style: { ...style.hint, margin: 0 } },
+                      hasMore
+                        ? '本批次未匹配到键，但后面还有数据。请点上方「加载更多」继续扫描。'
+                        : '没有匹配的键，可调整模式后刷新。'),
+                    meta.exhausted
+                      ? h('p', { style: { ...style.hint, color: '#eaa', margin: '6px 0 0' } },
+                          `已扫描 ${meta.scannedKeys ?? 0} 个键（${meta.rounds ?? 0} 轮）仍未找到，且达到扫描上限。请收窄匹配模式再试。`)
+                      : null,
+                  )
                 : tree.map((node) => renderNode(node, 0)),
           ),
           h('div', {

@@ -753,3 +753,12 @@ test('isExactCommand 区分「已敲完整命令」与「只敲了前缀」', ()
   assert.equal(exports.isExactCommand('', catalog), false)
   assert.equal(exports.isExactCommand('GET', []), false, '目录为空时不算精确匹配')
 })
+
+test('键浏览空结果时提示继续扫描，触顶时提示收窄模式，并展示扫描进度', () => {
+  const source = fs.readFileSync(CLIENT_BUNDLE, 'utf8')
+  assert.match(source, /本批次未匹配到键，但后面还有数据/)
+  assert.match(source, /请点上方「加载更多」继续扫描/)
+  assert.match(source, /且达到扫描上限。请收窄匹配模式再试/)
+  assert.match(source, /已扫描 \$\{meta\.scannedKeys\} 个键/)
+  assert.match(source, /meta\.exhausted/)
+})

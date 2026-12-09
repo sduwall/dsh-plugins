@@ -20,6 +20,7 @@ import {
   groupKeys,
   normalizePageOptions,
   normalizePattern,
+  scanBudgetFor,
 } from './key-browser.js'
 import { registerBridgeRoutes, BRIDGE_NAMESPACE } from './settings-bridge.js'
 import { CredentialStore } from './credential-store.js'
@@ -315,11 +316,14 @@ export async function apply(ctx, config) {
     const snapshot = makeSnapshot(source)
     const pattern = normalizePattern(options.pattern, snapshot.patternEscapeChars)
     const { cursor: startCursor, limit } = normalizePageOptions(options)
+    // 搜索模式（含通配符或非 * 的精确键名）必须能扫完整库，否则稀有键扫不到；
+    // 浏览模式 * 仍用小预算防误扫全库。预算由纯函数按模式决定，带硬上限兜底。
+    const budget = scanBudgetFor(pattern)
     const client = await ensureClient(conn)
     const page = await collectScanPage(
       (cursor, scanCount) => client.scan(cursor, 'MATCH', pattern, 'COUNT', String(scanCount))
         .then(([next, batch]) => [String(next), batch.map(serializeRedisValue)]),
-      options,
+      { ...options, maxRounds: budget.maxRounds, maxScanned: budget.maxScanned },
     )
     const types = await collectKeyTypes(client, page.keys)
 
@@ -327,12 +331,17 @@ export async function apply(ctx, config) {
       id: conn.id,
       db: conn.db,
       pattern,
+      mode: budget.mode,
       keys: page.keys,
       tree: groupKeys(page.keys, ':', types),
       limit,
       cursor: startCursor,
       nextCursor: page.nextCursor,
       hasMore: page.hasMore,
+      // 扫描进度：前端据此提示「当前批次未匹配、继续扫描」与触顶收窄。
+      scannedKeys: page.scannedKeys,
+      rounds: page.rounds,
+      exhausted: page.exhausted,
       // 兼容旧前端字段：语义变为「这一页后面还有更多」，不再是「已截断丢弃」。
       truncated: page.hasMore,
       collectedAt: Date.now(),

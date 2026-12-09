@@ -15,6 +15,15 @@ export const MAX_SCAN_LIMIT = 5000
 export const DEFAULT_ESCAPE_CHARS = '[]{}'
 /** 键值浏览翻页时每页默认条数，避免一次扫描返回过多键。 */
 export const DEFAULT_PAGE_SIZE = 200
+/**
+ * 搜索模式（pattern 含通配符，或非 `*` 的精确键名）的 SCAN 轮次预算。
+ * 浏览模式 `*` 仍用 25 轮小预算防止误扫全库；搜索必须能扫到游标归零，
+ * 否则 `*max*` 这类稀有键在 25 轮内必然扫不到。5000 轮 × COUNT 200 ≈
+ * 100 万键的生产库足以扫完一轮，超过则视为命中上限并提示用户收窄模式。
+ */
+export const SEARCH_SCAN_MAX_ROUNDS = 5000
+/** 单次搜索累计扫描键数硬上限，防止超大库 + 小 COUNT 导致轮次耗尽前耗时过长。 */
+export const SEARCH_SCAN_MAX_KEYS = 2_000_000
 export const MAX_HASH_FIELDS = 500
 export const MAX_LIST_ITEMS = 300
 export const MAX_SET_MEMBERS = 500
@@ -89,14 +98,36 @@ export function normalizePageOptions(options = {}) {
 }
 
 /**
+ * 判定匹配模式属于「浏览」还是「搜索」，据此选择 SCAN 预算。
+ *
+ * - 空 / `*` → 浏览：用小预算（每页 25 轮左右），避免误点刷新把大库扫一遍；
+ * - 其它（含 `*`/`?` 通配，或精确键名）→ 搜索：用大预算，必须能扫到游标归零，
+ *   否则 `*max*` 这类稀有键在 25 轮内几乎必然扫不到，用户会误以为键不存在。
+ *
+ * 注意：这里收到的是已经 normalizePattern 转义后的 pattern（如 `\[artifact\]*`），
+ * 反斜杠转义不影响通配符判定——`*` `?` 仍按通配符处理。
+ */
+export function scanBudgetFor(pattern) {
+  const text = String(pattern ?? '').trim()
+  if (text === '' || text === '*') {
+    return { mode: 'browse', maxRounds: undefined, maxScanned: undefined }
+  }
+  return { mode: 'search', maxRounds: SEARCH_SCAN_MAX_ROUNDS, maxScanned: SEARCH_SCAN_MAX_KEYS }
+}
+
+/**
  * 用一批可控的 SCAN 结果验证翻页语义，供服务端与测试共用。
  *
  * 核心规则：SCAN 的 cursor 只能定位到「批边界」，不能在批内截断后继续——
  * 批内剩下的键会因游标已推进而永久丢失。因此这里整批处理每一批，
- * 直到收够 limit 或游标归零；返回下一页游标与 hasMore。
+ * 直到收够 limit、游标归零或触及预算上限；返回下一页游标、hasMore 与扫描进度。
+ *
+ * 预算：options.maxRounds / options.maxScanned 可由服务端按「搜索/浏览」传入；
+ * 未传时沿用浏览模式的小预算（每页 25 轮左右）。搜索模式必须传大预算，
+ * 才能在一页内扫到稀有键，同时用硬上限兜底防止超大库扫不完卡死。
  *
  * @param scanPage 形如 async (cursor, count) => [nextCursor, keys[]]
- * @returns { keys, nextCursor, hasMore }
+ * @returns { keys, nextCursor, hasMore, scannedKeys, rounds, exhausted }
  */
 export async function collectScanPage(scanPage, options = {}) {
   const { cursor: startCursor, limit, count } = normalizePageOptions(options)
@@ -104,20 +135,34 @@ export async function collectScanPage(scanPage, options = {}) {
   const seen = new Set()
   let cursor = startCursor
   const scanCount = Math.max(1, Math.min(limit, count))
-  const maxRounds = Math.max(20, Math.ceil(MAX_SCAN_LIMIT / scanCount))
+  const defaultMaxRounds = Math.max(20, Math.ceil(MAX_SCAN_LIMIT / scanCount))
+  const maxRounds = Number.isFinite(options.maxRounds) && options.maxRounds > 0
+    ? Math.floor(options.maxRounds) : defaultMaxRounds
+  const maxScanned = Number.isFinite(options.maxScanned) && options.maxScanned > 0
+    ? Math.floor(options.maxScanned) : undefined
   let rounds = 0
+  let scannedKeys = 0
   do {
     const [next, batch] = await scanPage(cursor, scanCount)
     cursor = String(next)
     for (const raw of batch ?? []) {
+      scannedKeys += 1
       const key = typeof raw === 'string' ? raw : (raw?.key ?? null)
       if (typeof key !== 'string' || key === '' || seen.has(key)) continue
       seen.add(key)
       found.push(key)
     }
     rounds += 1
-    if (cursor === '0') return { keys: found, nextCursor: cursor, hasMore: false }
-    if (found.length >= limit || rounds >= maxRounds) return { keys: found, nextCursor: cursor, hasMore: true }
+    if (cursor === '0') {
+      return { keys: found, nextCursor: cursor, hasMore: false, scannedKeys, rounds, exhausted: false }
+    }
+    if (found.length >= limit) {
+      return { keys: found, nextCursor: cursor, hasMore: true, scannedKeys, rounds, exhausted: false }
+    }
+    if (rounds >= maxRounds || (maxScanned !== undefined && scannedKeys >= maxScanned)) {
+      // 触到硬上限：还有数据没扫完，但主动收手。exhausted=true 提示用户收窄模式。
+      return { keys: found, nextCursor: cursor, hasMore: true, scannedKeys, rounds, exhausted: true }
+    }
   } while (true)
 }
 
