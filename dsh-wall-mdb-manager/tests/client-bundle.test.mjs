@@ -63,6 +63,14 @@ test('apply 注册侧边栏入口与浮层两个槽位', () => {
   assert.equal(registered.length, 2)
   assert.equal(registered.find((r) => r.name === 'sidebar.footer.action')?.id, '@sduwall/dsh-wall-mdb-manager')
   assert.equal(registered.find((r) => r.name === 'shell.overlay')?.id, '@sduwall/dsh-wall-mdb-manager.workbench')
+  // 侧边栏入口展示名用中性的「数据工作台」，不再绑定具体数据库类型（未来可扩展 ES/Kafka）。
+  assert.equal(registered.find((r) => r.name === 'sidebar.footer.action')?.label(), '数据工作台')
+})
+
+test('入口与抽屉标题统一为「数据工作台」，不再写死 Redis 客户端', () => {
+  const source = fs.readFileSync(CLIENT_BUNDLE, 'utf8')
+  assert.equal((source.match(/数据工作台/g) || []).length >= 3, true, '入口 label、抽屉标题、slot label 三处均使用新名')
+  assert.doesNotMatch(source, /'Redis 客户端'|"Redis 客户端"/, '不应残留旧的 Redis 客户端展示文案')
 })
 
 test('bundle 声明 slots 与 layout 注入并导出工作台与入口组件', () => {

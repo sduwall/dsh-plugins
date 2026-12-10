@@ -3126,7 +3126,7 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = react.useState(workbenchOpen.get())
       react.useEffect(() => workbenchOpen.subscribe(setOpen), [])
       const wide = props?.wide !== false
-      const label = 'Redis 客户端'
+      const label = '数据工作台'
       return h(
         'button',
         {
@@ -3249,7 +3249,7 @@ window.__ModuleLoader__.load({
             },
           },
           h('span', { style: { fontSize: 17, lineHeight: 1 } }, '◈'),
-          h('strong', { style: { fontSize: 14, color: theme.text } }, 'Redis 客户端'),
+          h('strong', { style: { fontSize: 14, color: theme.text } }, '数据工作台'),
           h('button', {
             type: 'button',
             'aria-label': fullscreen ? '退出全屏' : '全屏',
@@ -3281,7 +3281,7 @@ window.__ModuleLoader__.load({
       // 常驻入口：侧边栏底部（设置按钮旁），点击打开右侧工作台抽屉。
       ctx.slots.inject('sidebar.footer.action', () =>
         ctx.slots.register(
-          { name: 'sidebar.footer.action', id: '@sduwall/dsh-wall-mdb-manager', order: 90, label: () => 'Redis 客户端' },
+          { name: 'sidebar.footer.action', id: '@sduwall/dsh-wall-mdb-manager', order: 90, label: () => '数据工作台' },
           SidebarEntry,
         ),
       )
