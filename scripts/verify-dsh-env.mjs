@@ -174,7 +174,8 @@ async function discoverPeers() {
     try { json = JSON.parse(await fs.readFile(pj, 'utf8')) } catch { continue }
     for (const [pkg, range] of Object.entries(json.peerDependencies || {})) {
       if (!pkg.startsWith('@deepseek-ai/')) continue
-      if (PKG_FILTER && pkg !== PKG_FILTER) continue
+      // --pkg 只过滤待验目标，不能过滤同伴 peer：dsh-settings 的真实入口依赖
+      // cordis，否则单包验证会因沙箱缺少 cordis 产生伪不兼容结果。
       if (!targets.has(pkg)) targets.set(pkg, { ranges: new Set(), plugins: new Set() })
       targets.get(pkg).ranges.add(range)
       targets.get(pkg).plugins.add(json.name)
@@ -301,6 +302,7 @@ async function main() {
       companionVersion.set(pkg, stable.length ? semver.maxSatisfying(stable, '*') : inScope.sort(semver.rcompare)[0])
     }
     for (const v of inScope) {
+      if (PKG_FILTER && pkg !== PKG_FILTER) continue
       todo.push({ pkg, version: v, range: inRanges(v, info.ranges), plugins: [...info.plugins] })
     }
   }
