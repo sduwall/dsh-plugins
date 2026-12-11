@@ -1144,12 +1144,24 @@ window.__ModuleLoader__.load({
         // 新增草稿也是对象（id 为空串），必须按 id 判断，否则会走「更新」分支匹配不到任何连接，
         // 结果是提示保存成功但什么都没写进去。
         const isNew = !editing?.id
-        const merged = applyDraftToConnection(editing ?? {
-          id: `conn-${Date.now()}`, name: '', type: dbType, group: folderScope,
-          host: '127.0.0.1', port: 6379, db: 0,
-          username: '', tls: false, readOnly: true,
-          blockedCommands: DEFAULT_BLOCKED, allowedCommands: [],
-        })
+        // 新建时必须在客户端生成确定且非空的 id：startNew 给出的 editing.id 是空串，
+        // 若用 `editing ?? {id: 默认}` 的写法，空串对象会短路默认值，导致 merged.id 仍为空。
+        // 空 id 会让密码按 credentialKeyFor('') 写到 .../conn，而配置侧 nextConnectionId()
+        // 自动补成 conn-1，两边键不一致 → 首次保存后测试连接读不到密码。这里显式构造 base。
+        // id 必须避开已存在的连接（与服务端 nextConnectionId 同策略），避免同毫秒连建或撞车。
+        const newId = (() => {
+          const taken = new Set(connections.map((c) => c?.id))
+          let n = 1
+          while (taken.has(`conn-${n}`)) n++
+          return `conn-${n}`
+        })()
+        const base = isNew
+          ? { id: newId, name: '', type: dbType, group: folderScope,
+              host: '127.0.0.1', port: 6379, db: 0,
+              username: '', tls: false, readOnly: true,
+              blockedCommands: DEFAULT_BLOCKED, allowedCommands: [] }
+          : editing
+        const merged = applyDraftToConnection(base)
         if (!merged) return
         if (!merged.name || !merged.host) { notify('error', '名称与主机不能为空'); return }
         try {

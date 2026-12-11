@@ -842,3 +842,22 @@ test('扫描间隔配置：localStorage 持久化、续扫用配置值、UI 提�
   assert.match(source, /if \(saved !== undefined\) setScanIntervalDraft\(saved\)/)
   assert.match(source, /const \{ value: next, invalid \} = scanIntervalOutcome\(value\)/)
 })
+
+test('新建连接首次保存即生成非空唯一 id，避免密码凭据键错配', () => {
+  const source = fs.readFileSync(CLIENT_BUNDLE, 'utf8')
+  const start = source.indexOf('const saveConnection = async () => {')
+  const end = source.indexOf('\n      const saveSecurity = ', start)
+  assert.ok(start >= 0 && end > start, '应存在 saveConnection 函数片段')
+  const fn = source.slice(start, end)
+  // 必须按 id 判断新建（startNew 给的 editing.id 是空串）
+  assert.match(fn, /const isNew = !editing\?\.id/)
+  // 关键回归点：新建分支显式构造带 id 的 base，不能再用 `editing ?? {默认}` —— 
+  // 空串 id 对象会短路默认值，导致 merged.id 为空、密码写到 .../conn 而配置补成 conn-1。
+  assert.doesNotMatch(fn, /applyDraftToConnection\(editing \?\?/)
+  assert.match(fn, /const base = isNew/)
+  assert.match(fn, /applyDraftToConnection\(base\)/)
+  // id 生成要避开已有连接（与服务端 nextConnectionId 同策略），保证唯一且非空
+  assert.match(fn, /const taken = new Set\(connections\.map\(\(c\) => c\?\.id\)\)/)
+  assert.match(fn, /while \(taken\.has\(`conn-\$\{n\}`\)\) n\+\+/)
+  assert.match(fn, /id: newId/)
+})
