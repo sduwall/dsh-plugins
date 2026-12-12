@@ -115,7 +115,7 @@ npm test
 | 依赖 | 角色 | 声明范围 | 说明 |
 | --- | --- | --- | --- |
 | `@deepseek-ai/cordis` | peer | `^4.0.5 \|\| ^4.1.0 \|\| ^4.2.0-alpha.2` | 插件容器与依赖注入；4.0 / 4.1 / 4.2-alpha 三个代际均已装配验证。 |
-| `@deepseek-ai/dsh-settings` | peer | `>=0.2.1-rc.5 <0.2.4` | 配置读写、secret 脱敏与 volatile 字段；0.2.1-rc.5、0.2.2-rc.5、0.2.3-alpha.4 已验证。 |
+| `@deepseek-ai/dsh-settings` | peer | `>=0.2.1-rc.5 <0.3.1` | 配置读写、secret 脱敏与 volatile 字段；0.2.1-rc.5、0.2.2-rc.5、0.2.3-alpha.4、0.3.0-alpha.1 已验证。 |
 | `@deepseek-ai/schemastery` | dependency | `^3.18.1` | 配置 Schema 校验；实测 3.18.5 / 3.19.0 / 3.20.0-alpha.2。 |
 | `ioredis` | dependency | `^5.11.1` | Redis 客户端，要求 Node `>=12.22.0`。 |
 
@@ -128,6 +128,7 @@ npm test
 | 0.2.1-rc.5 | 4.0.5 | 0.2.1-rc.5 | 3.18.5 | 1.8.6 | ✅ 通过 |
 | 0.2.2-rc.5（当前宿主） | 4.1.0 | 0.2.2-rc.5 | 3.19.0 | 1.9.0 | ✅ 通过 |
 | 0.2.3-alpha.4（前瞻） | 4.2.0-alpha.3 | 0.2.3-alpha.4 | 3.20.0-alpha.2 | 1.10.0-alpha.2 | ✅ 通过 |
+| 0.3.0-alpha.1（前瞻） | 4.2.0-alpha.4 | 0.3.0-alpha.1 | 3.20.0-alpha.4 | 1.10.0-alpha.4 | ✅ 通过 |
 
 > 0.1.x / 0.2.0-rc.x 宿主使用 cordis ~4.0.4、schemastery ~3.18.4，与 4.0.5 代际同属 cordis 4.0 线，理论可兼容，但未在本机逐一装配验证；如在这些老版本上遇到问题，欢迎反馈宿主版本与报错。
 
@@ -154,7 +155,7 @@ npm install --save-exact \
 node smoke.mjs /path/to/dsh-wall-mdb-manager
 ```
 
-peer 声明范围内的**全部 19 个已发布版本**（cordis 7 个 + dsh-settings 12 个）另有
+peer 声明范围内的**全部 21 个已发布版本**（cordis 8 个 + dsh-settings 13 个）另有
 monorepo 共享验证器做真机契约核对——真实 npm install、动态 import 后用原型方法签名
 判定世代、确认插件探测逻辑与真实契约一致。结果记在 `package.json` 的 `dsh.compatibility`。
 在 monorepo 根执行：

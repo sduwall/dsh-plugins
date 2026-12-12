@@ -9,7 +9,7 @@ DSH（DeepSeek Harness）插件 monorepo，统一管理与发布新开发的 DSH
 
 | 插件 | 版本 | 功能摘要 | 详细文档 |
 | --- | --- | --- | --- |
-| [dsh-wall-mdb-manager](./dsh-wall-mdb-manager) | 0.1.4 | 多连接 Redis 可视化客户端：键值浏览、命令工作台、连接管理与安全策略 | [README](./dsh-wall-mdb-manager/README.md) |
+| [dsh-wall-mdb-manager](./dsh-wall-mdb-manager) | 0.1.5 | 多连接 Redis 可视化客户端：键值浏览、命令工作台、连接管理与安全策略 | [README](./dsh-wall-mdb-manager/README.md) |
 
 ### dsh-wall-mdb-manager
 
@@ -37,7 +37,7 @@ pnpm verify:env:all    # 跨版本契约验证（全量重验）
 
 ## 兼容性验证
 
-插件在 cordis `^4.0.5 || ^4.1.0 || ^4.2.0-alpha.2` 与 dsh-settings `>=0.2.1-rc.5 <0.2.4` 范围内的 19 个已发布版本上完成真机安装、动态 import 与契约探测，结果记录在插件 `package.json` 的 `dsh.compatibility`。共享验证器见 `scripts/verify-dsh-env.mjs`，本地验证缓存 `dsh-check-env/` 不入库。
+插件在 cordis `^4.0.5 || ^4.1.0 || ^4.2.0-alpha.2` 与 dsh-settings `>=0.2.1-rc.5 <0.3.1` 范围内的 21 个已发布版本上完成真机安装、动态 import 与契约探测，结果记录在插件 `package.json` 的 `dsh.compatibility`。共享验证器见 `scripts/verify-dsh-env.mjs`，本地验证缓存 `dsh-check-env/` 不入库。
 
 ## 平台支持
 

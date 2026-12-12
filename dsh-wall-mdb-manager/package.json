@@ -58,7 +58,8 @@
         "4.1.0",
         "4.2.0-alpha.1",
         "4.2.0-alpha.2",
-        "4.2.0-alpha.3"
+        "4.2.0-alpha.3",
+        "4.2.0-alpha.4"
       ],
       "verifiedSettingsVersions": [
         "0.2.1-rc.5",
@@ -72,9 +73,10 @@
         "0.2.3-alpha.1",
         "0.2.3-alpha.2",
         "0.2.3-alpha.3",
-        "0.2.3-alpha.4"
+        "0.2.3-alpha.4",
+        "0.3.0-alpha.1"
       ],
-      "verifiedRange": "cordis ^4.0.5 || ^4.1.0 || ^4.2.0-alpha.2 与 dsh-settings >=0.2.1-rc.5 <0.2.4 范围内全部 19 个已发布版本，均经共享验证器真机安装+import+契约探测通过（见根目录 scripts/verify-dsh-env.mjs）",
+      "verifiedRange": "cordis ^4.0.5 || ^4.1.0 || ^4.2.0-alpha.2 与 dsh-settings >=0.2.1-rc.5 <0.3.1 范围内全部已发布版本，均经共享验证器真机安装+import+契约探测通过（见根目录 scripts/verify-dsh-env.mjs）",
       "note": "0.2.x 世代：Config 字段标 volatile，settings.configure({auto:false}) + loader/volatile-update 热对账；桥路由按运行时条目 id 定位描述符。复检：仓库根 pnpm verify:env（缓存 dsh-check-env/ 不入库）。"
     }
   },
@@ -84,7 +86,7 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.5 || ^4.1.0 || ^4.2.0-alpha.2",
-    "@deepseek-ai/dsh-settings": ">=0.2.1-rc.5 <0.2.4"
+    "@deepseek-ai/dsh-settings": ">=0.2.1-rc.5 <0.3.1"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
