@@ -28,6 +28,11 @@ const loginOnly = argv.includes('--login-only')
 
 const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 
+/** 同步等待指定毫秒（用于轮询发布结果，避免引入异步流程改动）。 */
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
 /** 执行 npm 命令，返回 stdout；失败时抛错。 */
 function runNpm(args, opts = {}) {
   return execFileSync(npmBin, [...args, '--registry', REGISTRY], {
@@ -82,7 +87,7 @@ try {
     // 2. 检查该版本是否已发布（避免重复发布报错）
     let published = false
     try {
-      const existing = runNpm(['view', `${name}@${version}`, 'version']).trim()
+      const existing = runNpm(['view', `${name}@${version}`, 'version', '--prefer-online']).trim()
       if (existing) published = true
     } catch {
       // npm view 对不存在的版本会报错，属正常情况
@@ -100,8 +105,30 @@ try {
       runNpm(['publish', '--access', 'public'], { cwd: packageDir, stdio: 'inherit' })
 
       // 4. 验证
-      console.log('\n验证发布结果...')
-      const live = runNpm(['view', `${name}@${version}`, 'version']).trim()
+      // npm 发布返回 202 后是异步处理，包需数分钟才对所有查询可见；
+      // 且 npm view 默认走缓存，刚发布的版本可能查不到。这里强制在线并轮询重试，
+      // 避免把「发布成功但尚未同步」误报成失败（误报会诱导重复发布）。
+      console.log('\n验证发布结果（npm 异步处理，可能需要几分钟）...')
+      let live = ''
+      const attempts = 18 // 最多约 3 分钟
+      for (let i = 1; i <= attempts; i++) {
+        try {
+          live = runNpm(['view', `${name}@${version}`, 'version', '--prefer-online']).trim()
+          if (live) break
+        } catch {
+          // 尚未可见，继续等待
+        }
+        if (i < attempts) {
+          console.log(`  第 ${i} 次查询暂不可见，10 秒后重试...`)
+          sleepSync(10_000)
+        }
+      }
+      if (!live) {
+        throw new Error(
+          `发布已提交，但等待约 3 分钟后仍查不到 ${name}@${version}；` +
+          '请稍后手动确认，不要重复执行发布。',
+        )
+      }
       console.log(`npmjs 上现可查到: ${name}@${live}`)
     }
   }
